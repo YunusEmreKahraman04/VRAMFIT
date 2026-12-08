@@ -25,7 +25,10 @@ Stop trusting static VRAM calculators. `vramfit` measures **real runtime peak VR
 
 ---
 
-## Desktop HUD Highlights (`v0.6.0`)
+## Desktop HUD Highlights (`v1.0.0`)
+
+- **Stacked VRAM Bar (Ollama vs Other Apps):** Physical GPU VRAM bar splits live occupancy into **Light Blue** (Ollama / LLM weights + KV-cache) and **Red** (all other desktop/background apps) with an inline `Ollama · Other · Free` breakdown.
+- **Minimalist Pro GUI (Dark & Light Themes):** 1-click **`◐`** theme toggle (`--theme dark|light`) with crisp `1px` borders, live sparkline, and zero outer shadow halo.
 
 - **Who Is Eating My VRAM? (Top VRAM Processes):** Zero-dependency GPU process monitor inside the drawer and `--probe` — reads Linux AMD `/proc/<pid>/fdinfo` (`drm-memory-vram`, deduplicated by `drm-client-id`), NVIDIA `nvidia-smi --query-compute-apps`, and merges Dockerized Ollama `/api/ps` VRAM so hidden browser/Electron/container hogs show up instantly.
 - **1-Click Compact Pill (`▬` / `⤢`):** Shrinks the HUD into a sleek single-row corner capsule (`13.1/20.0 GB · 62°C · 142W · qwen3:14b [⏏]`) so you can keep it open all day while coding or gaming.

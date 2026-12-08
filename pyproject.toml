@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vramfit"
-version = "0.6.0"
-description = "Live VRAM, KV-Cache, Context-Length & Throughput Profiler + Opaque Obsidian Telemetry Desktop HUD for Local LLMs"
+version = "1.0.0"
+description = "Live VRAM, KV-Cache, Context-Length & Throughput Profiler + Minimalist Pro Desktop HUD for Local LLMs"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -14,7 +14,7 @@ authors = [
 ]
 keywords = ["llm", "vram", "kv-cache", "benchmark", "ollama", "llama-cpp", "rocm", "cuda", "gpu", "hud"]
 classifiers = [
-  "Development Status :: 4 - Beta",
+  "Development Status :: 5 - Production/Stable",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
