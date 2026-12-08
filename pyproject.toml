@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vramfit"
+version = "0.3.0"
+description = "Live VRAM, KV-Cache, Context-Length & Throughput Profiler + Desktop Sticky HUD for Local LLMs"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Yunus Emre Kahraman" },
+]
+keywords = ["llm", "vram", "kv-cache", "benchmark", "ollama", "llama-cpp", "rocm", "cuda", "gpu"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Topic :: System :: Benchmark",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/YunusEmreKahraman04/VRAMFIT"
+Repository = "https://github.com/YunusEmreKahraman04/VRAMFIT"
+
+[project.scripts]
+vramfit = "vramfit.cli:main"
+vramfit-hud = "vramfit.hud:main"
+
+[tool.setuptools.packages.find]
+include = ["vramfit*"]

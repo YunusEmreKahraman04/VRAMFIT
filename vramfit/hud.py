@@ -1,0 +1,89 @@
+"""Desktop HUD launcher: auto-selects GTK3 on Linux or Tkinter on Windows/macOS."""
+
+from __future__ import annotations
+
+import argparse
+import platform
+import sys
+
+from .hud_common import install_desktop_entry
+
+
+def _has_gtk3() -> bool:
+    try:
+        import gi  # type: ignore[import-untyped]
+
+        gi.require_version("Gtk", "3.0")
+        return True
+    except Exception:
+        return False
+
+
+def _has_tk() -> bool:
+    try:
+        import tkinter  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="vramfit-hud",
+        description="vramfit desktop sticky-note performance HUD (Linux GTK3 / Windows & macOS Tkinter).",
+    )
+    p.add_argument("--url", default="http://127.0.0.1:11434", help="Local LLM server URL (default: http://127.0.0.1:11434)")
+    p.add_argument("--gpu", default=None, help="Select specific GPU (default: highest-VRAM discrete GPU)")
+    p.add_argument(
+        "--backend",
+        choices=["auto", "gtk", "tk"],
+        default="auto",
+        help="GUI toolkit backend (auto: GTK3 on Linux if installed, otherwise Tkinter).",
+    )
+    p.add_argument(
+        "--install-desktop",
+        action="store_true",
+        help="Install Linux application menu entry (~/.local/share/applications/vramfit.desktop).",
+    )
+    p.add_argument(
+        "--screenshot",
+        default=None,
+        help="Capture HUD window screenshot to a PNG path and exit (GTK3).",
+    )
+    p.add_argument("--expanded", action="store_true", help="Start with the results drawer expanded.")
+    args = p.parse_args(argv)
+
+    if args.install_desktop:
+        path = install_desktop_entry(args.url)
+        print(f"[OK] Desktop launcher installed: {path}")
+        return 0
+
+    backend = args.backend
+    if backend == "auto":
+        if platform.system() == "Linux" and _has_gtk3():
+            backend = "gtk"
+        elif _has_tk():
+            backend = "tk"
+        elif _has_gtk3():
+            backend = "gtk"
+        else:
+            print(
+                "[ERROR] Neither GTK3 (python3-gi) nor Tkinter (python3-tk) is available.",
+                file=sys.stderr,
+            )
+            return 2
+
+    if backend == "gtk":
+        from .hud_gtk import run_gtk_hud
+
+        return run_gtk_hud(
+            endpoint_url=args.url,
+            gpu_selector=args.gpu,
+            screenshot_path=args.screenshot,
+            force_expanded=args.expanded,
+        )
+
+    from .hud_tk import run_tk_hud
+
+    return run_tk_hud(endpoint_url=args.url, gpu_selector=args.gpu)
