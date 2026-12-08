@@ -32,38 +32,36 @@ logger = logging.getLogger(__name__)
 AUTO_UNLOAD_STEPS = (0, 60, 120, 300)  # Off, 1m, 2m, 5m
 
 CSS = b"""
-window.hud-win { background-color: transparent; }
+window.hud-win { background-color: rgba(0, 0, 0, 0); }
 
-/* 1:1 Opaque Obsidian Telemetry Card (#090d16) */
+/* 1:1 Opaque Obsidian Telemetry Card (#090d16) -- zero outer margin or gray halo */
 .hud-frame {
-    margin: 8px;
+    margin: 0px;
     background-color: #090d16;
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 12px;
-    box-shadow:
-        0 0 0 1px #020409,
-        0 14px 32px rgba(0, 0, 0, 0.58);
+    box-shadow: none;
 }
 .hud-frame.pill-mode {
     border-radius: 999px;
 }
 
-/* Live Spillover / Thermal visual pulse */
+/* Live Spillover / Thermal visual pulse (clean border + inset glow, zero outer halo) */
 .hud-frame.alert-warn {
-    border: 1.5px solid #f59e0b;
-    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35), 0 10px 26px rgba(0, 0, 0, 0.58);
+    border: 2px solid #f59e0b;
+    box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.35);
 }
 .hud-frame.alert-warn.pulse {
-    border: 1.5px solid #fbbf24;
-    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.55), 0 0 18px rgba(245, 158, 11, 0.42);
+    border: 2px solid #fbbf24;
+    box-shadow: inset 0 0 10px rgba(245, 158, 11, 0.35);
 }
 .hud-frame.alert-crit {
-    border: 1.5px solid #ef4444;
-    box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.45), 0 10px 26px rgba(0, 0, 0, 0.62);
+    border: 2px solid #ef4444;
+    box-shadow: inset 0 0 0 1px rgba(239, 68, 68, 0.45);
 }
 .hud-frame.alert-crit.pulse {
-    border: 1.5px solid #f87171;
-    box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.68), 0 0 22px rgba(239, 68, 68, 0.55);
+    border: 2px solid #f87171;
+    box-shadow: inset 0 0 12px rgba(239, 68, 68, 0.45);
 }
 
 .pill-root { padding: 6px 12px; }
@@ -463,12 +461,15 @@ def run_gtk_hud(
                 return None
             mode = "RGBA" if pb.get_has_alpha() else "RGB"
             img = Image.frombytes(mode, (pb.get_width(), pb.get_height()), pb.get_pixels(), "raw", mode, pb.get_rowstride())
-            bg = Image.new("RGB", img.size, (238, 240, 244))  # Stitch studio backdrop (#eef0f4)
-            if mode == "RGBA":
-                bg.paste(img, (0, 0), img.split()[3])
-            else:
-                bg.paste(img, (0, 0))
-            return bg
+            if mode != "RGBA":
+                return img.convert("P", palette=Image.Palette.ADAPTIVE, colors=255)
+            alpha = img.split()[3]
+            rgb = Image.new("RGB", img.size, (9, 13, 22))
+            rgb.paste(img, (0, 0), alpha)
+            pal = rgb.convert("P", palette=Image.Palette.ADAPTIVE, colors=255)
+            mask = Image.eval(alpha, lambda a: 255 if a <= 128 else 0)
+            pal.paste(255, mask)
+            return pal
 
         def _take_screenshot_and_quit(self, path: str) -> bool:
             gdk_win = self.get_window()
@@ -495,6 +496,8 @@ def run_gtk_hud(
                         append_images=self._gif_frames[1:],
                         duration=300,
                         loop=0,
+                        transparency=255,
+                        disposal=2,
                         optimize=True,
                     )
                 self.destroy()
