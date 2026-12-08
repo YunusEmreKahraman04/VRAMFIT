@@ -103,6 +103,9 @@ class TestHardwareParsers(unittest.TestCase):
         self.assertEqual(select_gpu(gpus, "610m").id, "amd:card2")  # type: ignore[union-attr]
         with self.assertRaises(ValueError):
             select_gpu(gpus, "rtx4090")
+        self.assertIsNone(select_gpu([], None))
+        with self.assertRaises(ValueError):
+            select_gpu([], "rtx4090")
 
 
 class TestHudCommonAndAggregation(unittest.TestCase):

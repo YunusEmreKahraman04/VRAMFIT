@@ -388,6 +388,8 @@ def discover_gpus() -> list[GpuDevice]:
 
 def select_gpu(gpus: list[GpuDevice], selector: str | None) -> GpuDevice | None:
     if not gpus:
+        if selector:
+            raise ValueError(f"--gpu '{selector}' requested, but no supported GPU devices were detected.")
         return None
     if not selector:
         return gpus[0]
