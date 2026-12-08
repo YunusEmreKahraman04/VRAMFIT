@@ -27,5 +27,5 @@
 | `semantic.danger` | `#F85149` | `#DC2626` | 92% safety tick mark, `LIMIT` / `OOM`, critical pulse |
 
 ## Zero-Dependency Native Graphics (`vramfit/hud_graphics.py`)
-- **Single-Tone VRAM Bar:** Pure-Python RGBA renderer drawing the sleek `6px` precision blue bar with an overhanging `#F85149` / `#DC2626` **92% safety limit tick mark**.
+- **2-Segment Stacked VRAM Bar:** Pure-Python RGBA renderer showing physical GPU VRAM occupancy with **Light Blue (`#58A6FF` / `#38BDF8`)** for Ollama / LLM weights + KV-cache and **Red (`#F85149` / `#EF4444`)** for all other desktop/background applications inside the same bar.
 - **Live Sparkline Strip:** Smooth antialiased `#58A6FF` / `#2563EB` polyline with subtle `16%` vertical gradient fill and crisp live tip dot (shifts to amber/crimson during alerts).

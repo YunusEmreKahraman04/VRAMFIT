@@ -296,11 +296,17 @@ class TestHudCommonAndAggregation(unittest.TestCase):
         self.assertIn("-ctk q8_0", gguf_cmd)
 
     def test_pure_python_stitch_rgba_renderers(self) -> None:
-        bar_dark = render_vram_bar_rgba(300, 10, 57.3, theme="dark")
-        bar_light = render_vram_bar_rgba(300, 10, 57.3, theme="light")
+        bar_dark = render_vram_bar_rgba(300, 10, 65.0, llm_pct=55.0, theme="dark")
+        bar_light = render_vram_bar_rgba(300, 10, 65.0, llm_pct=55.0, theme="light")
         self.assertEqual(len(bar_dark), 300 * 10 * 4)
         self.assertEqual(len(bar_light), 300 * 10 * 4)
         self.assertNotEqual(bar_dark[:4], bar_light[:4])
+        # Middle row: x=75 (25%) is inside Ollama blue segment, x=180 (60%) is inside Other red segment
+        mid_y = 5
+        px_llm = bar_dark[(mid_y * 300 + 75) * 4 : (mid_y * 300 + 75) * 4 + 3]
+        px_other = bar_dark[(mid_y * 300 + 180) * 4 : (mid_y * 300 + 180) * 4 + 3]
+        self.assertGreater(px_llm[2], px_llm[0])     # Blue dominant in Ollama segment
+        self.assertGreater(px_other[0], px_other[2]) # Red dominant in Other Apps segment
         spark = render_sparkline_rgba(300, 28, [12.0, 25.0, 57.3, 62.0], alert_level="ok", theme="dark")
         self.assertEqual(len(spark), 300 * 28 * 4)
         spark_light = render_sparkline_rgba(300, 28, [85.0, 94.0], alert_level="crit", theme="light")

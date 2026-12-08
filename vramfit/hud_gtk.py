@@ -678,9 +678,14 @@ def run_gtk_hud(
             self.img_vram_bar = Gtk.Image()
             self.img_vram_bar.set_halign(Gtk.Align.FILL)
             self.img_vram_bar.set_from_pixbuf(
-                _rgba_to_pixbuf(render_vram_bar_rgba(self._bar_w, self._bar_h, 0.0, theme=self.theme), self._bar_w, self._bar_h)
+                _rgba_to_pixbuf(render_vram_bar_rgba(self._bar_w, self._bar_h, 0.0, 0.0, theme=self.theme), self._bar_w, self._bar_h)
             )
             sec_vram.pack_start(self.img_vram_bar, False, False, 0)
+
+            # Minimal stacked VRAM breakdown legend (Light Blue = Ollama, Red = Other Apps)
+            self.lbl_vram_split = Gtk.Label(xalign=0)
+            self.lbl_vram_split.get_style_context().add_class("mono")
+            sec_vram.pack_start(self.lbl_vram_split, False, False, 0)
 
             self.img_spark = Gtk.Image()
             self.img_spark.set_halign(Gtk.Align.FILL)
@@ -1328,12 +1333,29 @@ def run_gtk_hud(
                 else:
                     self.spark_pts.append(pct)
 
+                ollama_vram = sum(int(m.get("size_vram_bytes") or 0) for m in st.loaded_models)
+                llm_vram = min(gpu_snap.vram_used, ollama_vram)
+                other_vram = max(0, gpu_snap.vram_used - llm_vram)
+                free_vram = max(0, gpu_snap.vram_total - gpu_snap.vram_used)
+                llm_pct = (llm_vram / gpu_snap.vram_total) * 100.0
+                blue_hex = "#38bdf8" if self.theme == "light" else "#58a6ff"
+                red_hex = "#ef4444" if self.theme == "light" else "#f85149"
+
                 self.img_vram_bar.set_from_pixbuf(
                     _rgba_to_pixbuf(
-                        render_vram_bar_rgba(self._bar_w, self._bar_h, pct, theme=self.theme, alert_level=alert.level),
+                        render_vram_bar_rgba(self._bar_w, self._bar_h, pct, llm_pct=llm_pct, theme=self.theme),
                         self._bar_w,
                         self._bar_h,
                     )
+                )
+                self.lbl_vram_split.set_markup(
+                    f"<span foreground='{blue_hex}' font='8.5'>●</span> "
+                    f"<span foreground='{t['text_sec']}' font='8.5'>Ollama</span> "
+                    f"<span foreground='{t['text_pri']}' font='8.5'>{llm_vram / GIB:.1f}G</span>"
+                    f"  <span foreground='{red_hex}' font='8.5'>●</span> "
+                    f"<span foreground='{t['text_sec']}' font='8.5'>Other</span> "
+                    f"<span foreground='{t['text_pri']}' font='8.5'>{other_vram / GIB:.1f}G</span>"
+                    f"  <span foreground='{t['text_mut']}' font='8.5'>· Free {free_vram / GIB:.1f}G</span>"
                 )
                 self.img_spark.set_from_pixbuf(
                     _rgba_to_pixbuf(

@@ -37,27 +37,20 @@ def render_vram_bar_rgba(
     width: int,
     height: int,
     pct: float,
-    limit_pct: float = 92.0,
+    llm_pct: float = 0.0,
     theme: str = "dark",
-    alert_level: str = "ok",
 ) -> bytes:
-    """Render Stitch Minimalist Pro single-tone precision VRAM bar with 92% safety limit tick."""
+    """Render 2-segment stacked VRAM bar: Light Blue = Ollama/LLM, Red = Other Apps (no limit tick)."""
     w = max(40, int(width))
-    h = max(10, int(height))
+    h = max(8, int(height))
     buf = bytearray(w * h * 4)
 
     is_light = theme == "light"
     bg_rgb = (255, 255, 255) if is_light else (20, 23, 28)        # #FFFFFF / #14171C
     track_rgb = (241, 245, 249) if is_light else (27, 31, 38)     # #F1F5F9 / #1B1F26
-    rim_rgb = (226, 232, 240) if is_light else (38, 43, 52)       # #E2E8F0 / rgba(255,255,255,0.06)
-    tick_rgb = (220, 38, 38) if is_light else (248, 81, 73)       # #DC2626 / #F85149
-
-    if alert_level == "crit" or pct >= limit_pct:
-        fill_rgb = (220, 38, 38) if is_light else (248, 81, 73)   # danger
-    elif alert_level == "warn" or pct >= 85.0:
-        fill_rgb = (217, 119, 6) if is_light else (210, 153, 34)  # warn
-    else:
-        fill_rgb = (37, 99, 235) if is_light else (88, 166, 255)  # #2563EB / #58A6FF
+    rim_rgb = (226, 232, 240) if is_light else (38, 43, 52)       # #E2E8F0 / subtle rim
+    llm_rgb = (56, 189, 248) if is_light else (88, 166, 255)      # Light blue (#38BDF8 / #58A6FF)
+    other_rgb = (239, 68, 68) if is_light else (248, 81, 73)      # Red (#EF4444 / #F85149)
 
     bg_r, bg_g, bg_b = bg_rgb
     for i in range(0, len(buf), 4):
@@ -66,16 +59,22 @@ def render_vram_bar_rgba(
         buf[i + 2] = bg_b
         buf[i + 3] = 255
 
-    # Thin sleek Stitch track (h-1.5 = ~6px centered in 10px canvas so 92% tick overhangs 2px)
-    pad_y = 2.0
+    pad_y = 1.0
     ty0, ty1 = pad_y, float(h) - pad_y
-    track_h = max(4.0, ty1 - ty0)
+    track_h = max(5.0, ty1 - ty0)
     radius = track_h * 0.5
-    clamped = max(0.0, min(100.0, pct))
-    fill_x1 = (clamped / 100.0) * float(w)
-    fr, fg, fb = fill_rgb
+
+    total_clamped = max(0.0, min(100.0, pct))
+    llm_clamped = max(0.0, min(total_clamped, llm_pct))
+    llm_x1 = (llm_clamped / 100.0) * float(w)
+    total_x1 = (total_clamped / 100.0) * float(w)
+    has_both = llm_clamped > 0.3 and (total_clamped - llm_clamped) > 0.3
+    sep_gap = 1.5 if has_both else 0.0
+
     tr, tg, tb = track_rgb
     rr, rg, rb = rim_rgb
+    lr, lg, lb = llm_rgb
+    or_, og, ob = other_rgb
 
     for y in range(h):
         fy = y + 0.5
@@ -84,27 +83,27 @@ def render_vram_bar_rgba(
             fx = x + 0.5
             idx = row_off + x * 4
             track_cov = _rounded_rect_coverage(fx, fy, 0.5, ty0, float(w) - 0.5, ty1, radius)
-            if track_cov > 0.0:
-                inner_cov = _rounded_rect_coverage(fx, fy, 1.5, ty0 + 1.0, float(w) - 1.5, ty1 - 1.0, max(1.0, radius - 1.0))
-                _blend_pixel(buf, idx, rr, rg, rb, track_cov)
-                if inner_cov > 0.0:
-                    _blend_pixel(buf, idx, tr, tg, tb, inner_cov)
-                if clamped > 0.2 and fx <= fill_x1 + 0.5:
-                    fill_cov = _rounded_rect_coverage(fx, fy, 1.0, ty0 + 0.5, max(1.0 + track_h, fill_x1), ty1 - 0.5, max(1.5, radius - 0.5))
-                    if fill_x1 < track_h:
-                        fill_cov = min(fill_cov, max(0.0, min(1.0, fill_x1 - fx + 0.5)))
-                    cov = min(track_cov, fill_cov)
-                    if cov > 0.0:
-                        _blend_pixel(buf, idx, fr, fg, fb, cov)
+            if track_cov <= 0.0:
+                continue
+            inner_cov = _rounded_rect_coverage(fx, fy, 1.5, ty0 + 1.0, float(w) - 1.5, ty1 - 1.0, max(1.0, radius - 1.0))
+            _blend_pixel(buf, idx, rr, rg, rb, track_cov)
+            if inner_cov > 0.0:
+                _blend_pixel(buf, idx, tr, tg, tb, inner_cov)
 
-    # 92% Safety Limit Tick Mark overhanging top/bottom cleanly
-    tick_x = int(round((max(10.0, min(98.0, limit_pct)) / 100.0) * (w - 1)))
-    kr, kg, kb = tick_rgb
-    for y in range(h):
-        for dx in (0, 1):
-            tx = tick_x + dx
-            if 0 <= tx < w:
-                _blend_pixel(buf, (y * w + tx) * 4, kr, kg, kb, 0.85 if dx == 0 else 0.45)
+            # Segment 1: Light Blue (Ollama / LLM VRAM)
+            if llm_clamped > 0.2 and fx <= llm_x1 + 0.5:
+                cov_llm = min(track_cov, max(0.0, min(1.0, llm_x1 - fx + 0.5)))
+                if cov_llm > 0.0:
+                    _blend_pixel(buf, idx, lr, lg, lb, cov_llm)
+
+            # Segment 2: Red (All Other Applications VRAM)
+            other_x0 = llm_x1 + sep_gap
+            if (total_clamped - llm_clamped) > 0.2 and fx >= other_x0 - 0.5 and fx <= total_x1 + 0.5:
+                left_edge = max(0.0, min(1.0, fx - other_x0 + 0.5))
+                right_edge = max(0.0, min(1.0, total_x1 - fx + 0.5))
+                cov_other = min(track_cov, left_edge, right_edge)
+                if cov_other > 0.0:
+                    _blend_pixel(buf, idx, or_, og, ob, cov_other)
 
     return bytes(buf)
 

@@ -188,10 +188,10 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None, force_theme: str | N
             self.lbl_vram_pct = tk.Label(vrow, text="-", fg=OK, bg=BG, font=("TkFixedFont", 10, "bold"))
             self.lbl_vram_pct.pack(side="right")
 
-            self.vram_canvas = tk.Canvas(self.body, height=10, bg=BOX_BG, highlightthickness=1, highlightbackground=BORDER_IN)
+            self.vram_canvas = tk.Canvas(self.body, height=9, bg=CTRL_BG, highlightthickness=1, highlightbackground=BORDER_IN)
             self.vram_canvas.pack(fill="x", pady=(4, 5))
-            self.vram_rect = self.vram_canvas.create_rectangle(0, 1, 0, 9, fill=OK, width=0)
-            self.vram_tick = self.vram_canvas.create_line(276, 0, 276, 10, fill="#fb7185", width=2)
+            self.vram_rect_llm = self.vram_canvas.create_rectangle(0, 1, 0, 8, fill="#38bdf8" if is_light else "#58a6ff", width=0)
+            self.vram_rect_other = self.vram_canvas.create_rectangle(0, 1, 0, 8, fill=BAD, width=0)
 
             self.lbl_spark = tk.Label(self.body, text="▁" * 38, fg=CYAN, bg=BOX_BG, anchor="w", padx=6, pady=3, font=("TkFixedFont", 9))
             self.lbl_spark.pack(fill="x", pady=(0, 4))
@@ -557,13 +557,15 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None, force_theme: str | N
                 pct = (gpu_snap.vram_used / gpu_snap.vram_total) * 100.0
                 used_short = f"{used_g:.1f}/{tot_g:.1f} GB"
                 self.lbl_vram.configure(text=f"{used_g:.2f} / {tot_g:.2f} GB")
-                col = BAD if pct >= 92 else (WARN if pct >= 85 else ACCENT)
                 self.lbl_vram_pct.configure(text=f"{pct:.1f}%", fg=BAD if pct >= 92 else (WARN if pct >= 85 else TEXT))
                 cw = max(self.vram_canvas.winfo_width(), 296)
-                self.vram_canvas.coords(self.vram_rect, 0, 1, int((pct / 100.0) * cw), 9)
-                self.vram_canvas.itemconfig(self.vram_rect, fill=col)
-                tx = int(0.92 * cw)
-                self.vram_canvas.coords(self.vram_tick, tx, 0, tx, 10)
+                ollama_vram = sum(int(m.get("size_vram_bytes") or 0) for m in st.loaded_models)
+                llm_vram = min(gpu_snap.vram_used, ollama_vram)
+                llm_w = int((llm_vram / gpu_snap.vram_total) * cw)
+                tot_w = int((pct / 100.0) * cw)
+                gap = 2 if (llm_w > 1 and tot_w - llm_w > 1) else 0
+                self.vram_canvas.coords(self.vram_rect_llm, 0, 1, llm_w, 8)
+                self.vram_canvas.coords(self.vram_rect_other, min(tot_w, llm_w + gap), 1, tot_w, 8)
                 self.spark_pts.append(pct)
                 self.lbl_spark.configure(text=render_sparkline(list(self.spark_pts)))
 
