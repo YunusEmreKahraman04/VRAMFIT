@@ -133,11 +133,27 @@ def save_hud_config(cfg: dict[str, Any]) -> None:
         logger.debug("Failed saving HUD config %s: %s", CONFIG_PATH, exc)
 
 
+def build_bench_env() -> dict[str, str]:
+    """Ensure child `python -m vramfit.cli` resolves the package even from uninstalled clones."""
+    env = os.environ.copy()
+    if (REPO_DIR / "vramfit" / "__init__.py").is_file():
+        existing = env.get("PYTHONPATH", "")
+        repo_str = str(REPO_DIR)
+        parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+        if repo_str not in parts:
+            parts.insert(0, repo_str)
+            env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
+
 def install_desktop_entry(endpoint_url: str) -> Path:
     apps_dir = Path.home() / ".local" / "share" / "applications"
     apps_dir.mkdir(parents=True, exist_ok=True)
     desktop_file = apps_dir / "vramfit.desktop"
-    exec_cmd = f"{sys.executable} {REPO_DIR / 'hud.py'} --url {endpoint_url}"
+    if (REPO_DIR / "vramfit" / "__init__.py").is_file():
+        exec_cmd = f"env PYTHONPATH={REPO_DIR} {sys.executable} -m vramfit.hud --url {endpoint_url}"
+    else:
+        exec_cmd = f"{sys.executable} -m vramfit.hud --url {endpoint_url}"
     content = "\n".join(
         [
             "[Desktop Entry]",
@@ -146,7 +162,7 @@ def install_desktop_entry(endpoint_url: str) -> Path:
             "GenericName=LLM VRAM & Speed Profiler",
             "Comment=Live local LLM VRAM, thermal, power & context profiling widget",
             f"Exec={exec_cmd}",
-            f"Path={REPO_DIR}",
+            f"Path={Path.home()}",
             "Icon=utilities-system-monitor",
             "Terminal=false",
             "Categories=Development;System;Monitor;",

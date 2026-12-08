@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 REPO_URL = "https://github.com/YunusEmreKahraman04/VRAMFIT"
 
 MIB = 1024 * 1024
@@ -11,7 +11,7 @@ GIB = 1024 * 1024 * 1024
 # Editable defaults
 DEFAULT_ENDPOINT = "http://127.0.0.1:8080"
 DEFAULT_LLAMA_SERVER_BIN = "llama-server"
-DEFAULT_MANAGED_PORT = 18080
+DEFAULT_MANAGED_PORT = 0  # 0 => auto-select a free ephemeral local port
 
 DEFAULT_CONTEXTS: list[int] | None = None
 DEFAULT_KV_CACHE_TYPES = ["f16", "q8_0", "q4_0"]

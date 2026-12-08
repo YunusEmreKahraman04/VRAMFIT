@@ -1,24 +1,17 @@
-"""Linux GTK3 sticky-note floating HUD with double-contour dark glass styling."""
+"""Thin Linux GTK3 floating sticky-note HUD view backed by HudController."""
 
 from __future__ import annotations
 
 import collections
-import http.client
 import json
 import logging
 import os
 import signal
-import subprocess
-import threading
-import time
 from pathlib import Path
 from typing import Any
 
 from . import GIB
-from .backends import http_json_get, query_ollama_ps, unload_ollama_model
-from .hardware import GpuSnapshot, RamSnapshot, discover_gpus, read_ram_snapshot, select_gpu, subprocess_no_window_kwargs
 from .hud_common import (
-    build_bench_cmd,
     clamp_position,
     format_mini_table,
     list_json_reports,
@@ -26,16 +19,14 @@ from .hud_common import (
     render_sparkline,
     save_hud_config,
     short_gpu_name,
-    stop_subprocess_safely,
 )
+from .hud_controller import HudController
 from .reports import fmt_gb, fmt_tps, format_markdown_report
 
 logger = logging.getLogger(__name__)
 
 CSS = b"""
-window.hud-win {
-    background-color: transparent;
-}
+window.hud-win { background-color: transparent; }
 .hud-frame {
     margin: 7px;
     background-color: rgba(10, 14, 24, 0.80);
@@ -126,7 +117,7 @@ label {
     font-size: 10.5px;
     color: #e2e8f0;
 }
-combobox button {
+entry, combobox button {
     background-image: none;
     background-color: rgba(12, 18, 30, 0.90);
     color: #f1f5f9;
@@ -162,6 +153,7 @@ def run_gtk_hud(
     endpoint_url: str,
     gpu_selector: str | None,
     screenshot_path: str | None = None,
+    record_gif_path: str | None = None,
     force_expanded: bool = False,
 ) -> int:
     if os.environ.get("DISPLAY") and "GDK_BACKEND" not in os.environ:
@@ -173,63 +165,25 @@ def run_gtk_hud(
     gi.require_version("Gdk", "3.0")
     from gi.repository import Gdk, GLib, Gtk  # type: ignore[import-untyped]
 
-    class VramBarWidget(Gtk.ProgressBar):
-        def __init__(self) -> None:
-            super().__init__()
-            self.set_show_text(False)
-            self.get_style_context().add_class("bar-ok")
-
-        def set_value(self, pct: float) -> None:
-            pct = max(0.0, min(100.0, pct))
-            self.set_fraction(pct / 100.0)
-            ctx = self.get_style_context()
-            for cls in ("bar-ok", "bar-warn", "bar-bad"):
-                ctx.remove_class(cls)
-            if pct >= 90.0:
-                ctx.add_class("bar-bad")
-            elif pct >= 75.0:
-                ctx.add_class("bar-warn")
-            else:
-                ctx.add_class("bar-ok")
-
-    class SparklineWidget(Gtk.Label):
-        def __init__(self) -> None:
-            super().__init__(label="▁" * 36, xalign=0)
-            self.points: collections.deque[float] = collections.deque([0.0] * 36, maxlen=36)
-            self.get_style_context().add_class("mono")
-            self.get_style_context().add_class("spark-lbl")
-
-        def push(self, pct: float) -> None:
-            self.points.append(max(0.0, min(100.0, pct)))
-            self.set_text(render_sparkline(list(self.points)))
-
     class VramfitGtkWindow(Gtk.Window):
         def __init__(self) -> None:
             super().__init__(title="vramfit HUD")
-            self.endpoint_url = endpoint_url.rstrip("/")
-            self.gpus = discover_gpus()
-            self.gpu = select_gpu(self.gpus, gpu_selector)
-
             saved = load_hud_config()
-            self.pinned: bool = bool(saved.get("pinned", True))
-            self.expanded: bool = True if force_expanded else bool(saved.get("expanded", False))
-            self.alpha_mode: int = int(saved.get("alpha_mode", 0)) % 3
-            self.saved_pos: tuple[int, int] | None = (
-                (int(saved["x"]), int(saved["y"])) if ("x" in saved and "y" in saved) else None
-            )
-            self._save_timer_id: int | None = None
+            initial_url = endpoint_url or str(saved.get("endpoint_url") or "http://127.0.0.1:11434")
+            self.ctrl = HudController(endpoint_url=initial_url, gpu_selector=gpu_selector)
 
-            self.running_proc: subprocess.Popen[str] | None = None
-            self.run_state = "idle"
-            self.current_step = ""
-            self.latest_metric: dict[str, Any] = {}
+            self.pinned: bool = bool(saved.get("pinned", True))
+            self.expanded: bool = True if (force_expanded or record_gif_path) else bool(saved.get("expanded", False))
+            self.alpha_mode: int = int(saved.get("alpha_mode", 0)) % 3
+            self.saved_pos = (int(saved["x"]), int(saved["y"])) if ("x" in saved and "y" in saved) else None
+            self._save_timer_id: int | None = None
+            self._capture_mode = bool(screenshot_path or record_gif_path)
+            self._gif_frames: list[Any] = []
+            self._gif_tick = 0
+
+            self.spark_pts: collections.deque[float] = collections.deque([0.0] * 36, maxlen=36)
             self.active_report: dict[str, Any] | None = None
             self.report_paths: list[Path] = []
-            self.loaded_models: list[dict[str, Any]] = []
-            self._cached_gpu_snap: GpuSnapshot | None = self.gpu.read() if self.gpu else None
-            self._cached_ram_snap: RamSnapshot | None = read_ram_snapshot()
-            self._alive = True
-            self.lock = threading.Lock()
 
             self.set_decorated(False)
             self.set_resizable(False)
@@ -255,24 +209,43 @@ def run_gtk_hud(
             self._build_ui()
             self._apply_alpha_class()
             self._load_reports_and_latest()
-            self._refresh_models_async()
+            self._trigger_model_refresh()
 
             self.show_all()
             self.drawer_box.set_visible(self.expanded)
             self.btn_expand.set_label("▴" if self.expanded else "▾")
             self.btn_stop.set_visible(False)
-            if self.saved_pos is not None and not screenshot_path:
+            if self.saved_pos is not None and not self._capture_mode:
                 GLib.idle_add(self._restore_position)
             else:
                 GLib.idle_add(self._snap_corner, "right")
 
             self._tick()
             GLib.timeout_add(500, self._tick)
-            threading.Thread(target=self._telemetry_loop, daemon=True).start()
-            threading.Thread(target=self._ollama_ps_loop, daemon=True).start()
 
             if screenshot_path:
                 GLib.timeout_add(1100, self._take_screenshot_and_quit, screenshot_path)
+            elif record_gif_path:
+                GLib.timeout_add(350, self._capture_gif_frame, record_gif_path)
+
+        def _grab_pil_frame(self) -> Any | None:
+            from PIL import Image  # type: ignore[import-untyped]
+
+            gdk_win = self.get_window()
+            if gdk_win is None:
+                return None
+            w, h = self.get_size()
+            pb = Gdk.pixbuf_get_from_window(gdk_win, 0, 0, w, h)
+            if pb is None:
+                return None
+            mode = "RGBA" if pb.get_has_alpha() else "RGB"
+            img = Image.frombytes(mode, (pb.get_width(), pb.get_height()), pb.get_pixels(), "raw", mode, pb.get_rowstride())
+            bg = Image.new("RGB", img.size, (15, 23, 42))
+            if mode == "RGBA":
+                bg.paste(img, (0, 0), img.split()[3])
+            else:
+                bg.paste(img, (0, 0))
+            return bg
 
         def _take_screenshot_and_quit(self, path: str) -> bool:
             gdk_win = self.get_window()
@@ -285,6 +258,26 @@ def run_gtk_hud(
             self.destroy()
             return False
 
+        def _capture_gif_frame(self, path: str) -> bool:
+            self._gif_tick += 1
+            frame = self._grab_pil_frame()
+            if frame is not None:
+                self._gif_frames.append(frame)
+            if self._gif_tick >= 16:
+                if self._gif_frames:
+                    Path(path).parent.mkdir(parents=True, exist_ok=True)
+                    self._gif_frames[0].save(
+                        path,
+                        save_all=True,
+                        append_images=self._gif_frames[1:],
+                        duration=320,
+                        loop=0,
+                        optimize=True,
+                    )
+                self.destroy()
+                return False
+            return True
+
         def _build_ui(self) -> None:
             self.frame_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             self.frame_box.get_style_context().add_class("hud-frame")
@@ -296,11 +289,11 @@ def run_gtk_hud(
             self.frame_box.pack_start(root, True, True, 0)
 
             top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-            self.lbl_title = Gtk.Label(label="VRAMFIT")
-            self.lbl_title.get_style_context().add_class("title-lbl")
+            lbl_title = Gtk.Label(label="VRAMFIT")
+            lbl_title.get_style_context().add_class("title-lbl")
             self.lbl_status = Gtk.Label(label="● LIVE")
             self.lbl_status.get_style_context().add_class("status-idle")
-            top.pack_start(self.lbl_title, False, False, 0)
+            top.pack_start(lbl_title, False, False, 0)
             top.pack_start(self.lbl_status, False, False, 4)
             top.pack_start(Gtk.Box(), True, True, 0)
 
@@ -313,14 +306,12 @@ def run_gtk_hud(
             self.btn_expand = self._icon_btn("▾", "Toggle benchmark & results drawer", self._toggle_drawer)
             btn_close = self._icon_btn("✕", "Close", lambda *_: self.destroy())
             btn_close.get_style_context().add_class("close-btn")
-
             for b in (self.btn_alpha, self.btn_left, self.btn_right, self.btn_pin, self.btn_expand, btn_close):
                 top.pack_start(b, False, False, 0)
             root.pack_start(top, False, False, 0)
 
             gpu_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            gpu_txt = f"{short_gpu_name(self.gpu.name)} · {self.gpu.vram_total / GIB:.0f}G" if self.gpu else "No GPU sensor"
-            self.lbl_gpu = Gtk.Label(label=gpu_txt, xalign=0)
+            self.lbl_gpu = Gtk.Label(label=self._gpu_header_text(), xalign=0)
             self.lbl_gpu.get_style_context().add_class("muted")
             self.lbl_sensors = Gtk.Label(label="", xalign=1)
             self.lbl_sensors.get_style_context().add_class("sensor-lbl")
@@ -338,11 +329,15 @@ def run_gtk_hud(
             vram_row.pack_end(self.lbl_vram, False, False, 0)
             root.pack_start(vram_row, False, False, 0)
 
-            self.vram_bar = VramBarWidget()
+            self.vram_bar = Gtk.ProgressBar()
+            self.vram_bar.set_show_text(False)
+            self.vram_bar.get_style_context().add_class("bar-ok")
             root.pack_start(self.vram_bar, False, False, 0)
 
-            self.spark = SparklineWidget()
-            root.pack_start(self.spark, False, False, 0)
+            self.lbl_spark = Gtk.Label(label="▁" * 36, xalign=0)
+            self.lbl_spark.get_style_context().add_class("mono")
+            self.lbl_spark.get_style_context().add_class("spark-lbl")
+            root.pack_start(self.lbl_spark, False, False, 0)
 
             self.lbl_mem2 = Gtk.Label(label="GTT: -  |  RAM: -", xalign=0)
             self.lbl_mem2.get_style_context().add_class("muted")
@@ -355,7 +350,7 @@ def run_gtk_hud(
             self.lbl_loaded.get_style_context().add_class("loaded-none")
             self.lbl_loaded.get_style_context().add_class("mono")
             self.lbl_loaded.set_ellipsize(3)
-            self.btn_eject = self._icon_btn("⏏", "Unload active Ollama models from VRAM", self._on_eject_models)
+            self.btn_eject = self._icon_btn("⏏", "Unload active Ollama models from VRAM", self._on_eject)
             self.btn_eject.get_style_context().add_class("eject-btn")
             self.btn_eject.set_sensitive(False)
             loaded_row.pack_start(self.lbl_loaded, True, True, 0)
@@ -378,8 +373,30 @@ def run_gtk_hud(
             foot.pack_end(self.lbl_step, False, False, 0)
             root.pack_start(foot, False, False, 0)
 
+            # Drawer: Endpoint URL + optional GPU switcher + Model/Preset + Actions + Results
             self.drawer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             self.drawer_box.get_style_context().add_class("drawer")
+
+            url_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            self.ent_url = Gtk.Entry()
+            self.ent_url.set_text(self.ctrl.endpoint_url)
+            self.ent_url.set_tooltip_text("LLM server URL (Ollama :11434, llama-server :8080, LM Studio :1234)")
+            self.ent_url.connect("activate", self._on_apply_url)
+            btn_url = self._icon_btn("↻", "Apply URL and refresh models", self._on_apply_url)
+            url_row.pack_start(self.ent_url, True, True, 0)
+            url_row.pack_end(btn_url, False, False, 0)
+            self.drawer_box.pack_start(url_row, False, False, 0)
+
+            if len(self.ctrl.gpus) > 1:
+                self.cmb_gpu = Gtk.ComboBoxText()
+                active_g = 0
+                for i, g in enumerate(self.ctrl.gpus):
+                    self.cmb_gpu.append(g.id, f"{g.id} · {short_gpu_name(g.name)} ({g.vram_total / GIB:.1f}G)")
+                    if self.ctrl.gpu and g.id == self.ctrl.gpu.id:
+                        active_g = i
+                self.cmb_gpu.set_active(active_g)
+                self.cmb_gpu.connect("changed", self._on_gpu_changed)
+                self.drawer_box.pack_start(self.cmb_gpu, False, False, 0)
 
             row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             self.cmb_model = Gtk.ComboBoxText()
@@ -398,12 +415,11 @@ def run_gtk_hud(
             self.btn_start.connect("clicked", self._on_start_bench)
             self.btn_stop = Gtk.Button(label="■ Stop")
             self.btn_stop.get_style_context().add_class("stop-btn")
-            self.btn_stop.connect("clicked", self._on_stop_bench)
+            self.btn_stop.connect("clicked", lambda *_: self.ctrl.stop_bench())
             self.cmb_report = Gtk.ComboBoxText()
             self.cmb_report.set_hexpand(True)
             self.cmb_report.connect("changed", self._on_report_selected)
-            self.btn_md = self._icon_btn("📋 MD", "Copy active report as Reddit/GitHub Markdown", self._on_copy_markdown)
-
+            self.btn_md = self._icon_btn("📋 MD", "Copy active report as Reddit/GitHub Markdown", self._on_copy_md)
             row2.pack_start(self.btn_start, False, False, 0)
             row2.pack_start(self.btn_stop, False, False, 0)
             row2.pack_start(self.cmb_report, True, True, 0)
@@ -416,6 +432,10 @@ def run_gtk_hud(
             self.lbl_table.set_selectable(True)
             self.drawer_box.pack_start(self.lbl_table, False, False, 0)
             root.pack_start(self.drawer_box, False, False, 0)
+
+        def _gpu_header_text(self) -> str:
+            g = self.ctrl.gpu
+            return f"{short_gpu_name(g.name)} · {g.vram_total / GIB:.0f}G" if g else "No GPU sensor"
 
         def _icon_btn(self, text: str, tooltip: str, cb: Any) -> Gtk.Button:
             b = Gtk.Button(label=text)
@@ -440,11 +460,18 @@ def run_gtk_hud(
 
         def _persist_now(self) -> bool:
             self._save_timer_id = None
-            if screenshot_path:
+            if self._capture_mode:
                 return False
             x, y = self.get_position()
             save_hud_config(
-                {"x": x, "y": y, "pinned": self.pinned, "alpha_mode": self.alpha_mode, "expanded": self.expanded}
+                {
+                    "x": x,
+                    "y": y,
+                    "pinned": self.pinned,
+                    "alpha_mode": self.alpha_mode,
+                    "expanded": self.expanded,
+                    "endpoint_url": self.ctrl.endpoint_url,
+                }
             )
             return False
 
@@ -520,26 +547,38 @@ def run_gtk_hud(
             self.resize(322, 10)
             self._schedule_persist()
 
-        def _telemetry_loop(self) -> None:
-            """Poll GPU & RAM sensors off the main GUI thread so nvidia-smi never freezes UI."""
-            interval = 1.0 if (self.gpu and self.gpu.vendor == "nvidia") else 0.5
-            while self._alive:
-                g_snap = self.gpu.read() if self.gpu else None
-                r_snap = read_ram_snapshot()
-                with self.lock:
-                    self._cached_gpu_snap = g_snap
-                    self._cached_ram_snap = r_snap
-                time.sleep(interval)
+        def _on_apply_url(self, *_args: Any) -> None:
+            clean = self.ctrl.set_endpoint_url(self.ent_url.get_text())
+            self.ent_url.set_text(clean)
+            self._schedule_persist()
+            self._trigger_model_refresh()
 
-        def _ollama_ps_loop(self) -> None:
-            while self._alive:
-                models = query_ollama_ps(self.endpoint_url, timeout=2.0)
-                with self.lock:
-                    self.loaded_models = models
-                GLib.idle_add(self._render_loaded_models, models)
-                time.sleep(2.0)
+        def _on_gpu_changed(self, combo: Gtk.ComboBoxText) -> None:
+            gid = combo.get_active_id()
+            if gid:
+                self.ctrl.set_gpu_by_id(gid)
+                self.lbl_gpu.set_text(self._gpu_header_text())
 
-        def _render_loaded_models(self, models: list[dict[str, Any]]) -> bool:
+        def _trigger_model_refresh(self) -> None:
+            self.ctrl.refresh_models_async(lambda models: GLib.idle_add(self._populate_models, models))
+
+        def _populate_models(self, models: list[str]) -> bool:
+            self.cmb_model.remove_all()
+            items = models or ["qwen3:14b"]
+            active_idx = 0
+            for i, m in enumerate(items):
+                self.cmb_model.append_text(m)
+                if "qwen3:14b" in m:
+                    active_idx = i
+            self.cmb_model.set_active(active_idx)
+            return False
+
+        def _on_eject(self, *_args: Any) -> None:
+            if self.ctrl.unload_models_async(lambda models: GLib.idle_add(self._render_loaded, models)):
+                self.btn_eject.set_sensitive(False)
+                self.lbl_loaded.set_text("Unloading VRAM...")
+
+        def _render_loaded(self, models: list[dict[str, Any]]) -> bool:
             ctx = self.lbl_loaded.get_style_context()
             for c in ("loaded-ok", "loaded-warn", "loaded-none"):
                 ctx.remove_class(c)
@@ -561,63 +600,14 @@ def run_gtk_hud(
             self.btn_eject.set_sensitive(True)
             return False
 
-        def _on_eject_models(self, *_args: Any) -> None:
-            with self.lock:
-                names = [m["name"] for m in self.loaded_models if m.get("name")]
-            if not names:
-                return
-            self.btn_eject.set_sensitive(False)
-            self.lbl_loaded.set_text("Unloading VRAM...")
-
-            def worker() -> None:
-                for name in names:
-                    unload_ollama_model(self.endpoint_url, name)
-                time.sleep(0.4)
-                models = query_ollama_ps(self.endpoint_url, timeout=2.0)
-                with self.lock:
-                    self.loaded_models = models
-                GLib.idle_add(self._render_loaded_models, models)
-
-            threading.Thread(target=worker, daemon=True).start()
-
-        def _on_copy_markdown(self, *_args: Any) -> None:
+        def _on_copy_md(self, *_args: Any) -> None:
             if not self.active_report:
                 return
-            md = format_markdown_report(self.active_report)
             cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-            cb.set_text(md, -1)
+            cb.set_text(format_markdown_report(self.active_report), -1)
             cb.store()
             self.btn_md.set_label("✓ MD")
             GLib.timeout_add(1500, lambda: (self.btn_md.set_label("📋 MD"), False)[1])
-
-        def _refresh_models_async(self) -> None:
-            def worker() -> None:
-                models: list[str] = []
-                try:
-                    status, data = http_json_get(f"{self.endpoint_url}/v1/models", timeout=3.0)
-                    if status == 200 and isinstance(data, dict):
-                        for item in data.get("data") or []:
-                            if isinstance(item, dict) and item.get("id"):
-                                models.append(str(item["id"]))
-                except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
-                    logger.debug("HUD model refresh failed: %s", exc)
-                GLib.idle_add(self._populate_models, models)
-
-            threading.Thread(target=worker, daemon=True).start()
-
-        def _populate_models(self, models: list[str]) -> bool:
-            self.cmb_model.remove_all()
-            if not models:
-                self.cmb_model.append_text("qwen3:14b")
-                self.cmb_model.set_active(0)
-                return False
-            active_idx = 0
-            for i, m in enumerate(models):
-                self.cmb_model.append_text(m)
-                if "qwen3:14b" in m:
-                    active_idx = i
-            self.cmb_model.set_active(active_idx)
-            return False
 
         def _load_reports_and_latest(self, select_name: str | None = None) -> None:
             self.report_paths = list_json_reports()
@@ -642,7 +632,7 @@ def run_gtk_hud(
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError, ValueError) as exc:
-                logger.debug("Failed reading report %s: %s", path, exc)
+                logger.debug("Failed loading report %s: %s", path, exc)
                 return
             self.active_report = data
             sw = data.get("sweet_spot")
@@ -659,87 +649,43 @@ def run_gtk_hud(
             self.lbl_table.set_text(format_mini_table(results, sw))
 
         def _on_start_bench(self, *_args: Any) -> None:
-            if self.running_proc is not None and self.running_proc.poll() is None:
-                return
             model = self.cmb_model.get_active_text() or "qwen3:14b"
             preset = self.cmb_preset.get_active_text() or "4K–32K"
-            cmd, out_path = build_bench_cmd(self.endpoint_url, model, preset, self.gpu.id if self.gpu else None)
-
-            self.run_state = "running"
-            self.current_step = "Starting..."
-            self.btn_start.set_visible(False)
-            self.btn_stop.set_visible(True)
-            self.lbl_table.set_text(f"Running: {model} ({preset})\n...")
-
-            self.running_proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,
-                **subprocess_no_window_kwargs(),
+            started = self.ctrl.start_bench(
+                model=model,
+                preset=preset,
+                on_table=lambda txt: GLib.idle_add(self.lbl_table.set_text, txt),
+                on_finish=lambda rc, out_p: GLib.idle_add(self._on_bench_finished, rc, out_p),
             )
-            threading.Thread(target=self._watch_bench, args=(self.running_proc, out_path), daemon=True).start()
+            if started:
+                self.btn_start.set_visible(False)
+                self.btn_stop.set_visible(True)
+                self.lbl_table.set_text(f"Running: {model} ({preset})\n...")
 
-        def _watch_bench(self, proc: subprocess.Popen[str], out_path: Path) -> None:
-            assert proc.stdout is not None
-            live_rows: list[dict[str, Any]] = []
-            for raw in proc.stdout:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                etype = ev.get("event")
-                if etype == "step_start":
-                    with self.lock:
-                        self.current_step = f"ctx={ev.get('ctx')}"
-                elif etype == "step_done" and isinstance(ev.get("result"), dict):
-                    r = ev["result"]
-                    live_rows.append(r)
-                    with self.lock:
-                        self.latest_metric = {
-                            "prefill": fmt_tps(r.get("prefill_tps")),
-                            "gen": fmt_tps(r.get("gen_tps")),
-                            "peak": fmt_gb(r.get("peak_vram_bytes")),
-                        }
-                    GLib.idle_add(self.lbl_table.set_text, format_mini_table(live_rows))
-
-            rc = proc.wait()
-            GLib.idle_add(self._on_bench_finished, rc, out_path)
-
-        def _on_bench_finished(self, rc: int, out_path: Path) -> bool:
-            self.running_proc = None
-            self.run_state = "idle" if rc == 0 else "error"
-            self.current_step = ""
+        def _on_bench_finished(self, _rc: int, out_path: Path) -> bool:
             self.btn_start.set_visible(True)
             self.btn_stop.set_visible(False)
             if out_path.is_file():
                 self._load_reports_and_latest(select_name=out_path.name)
             return False
 
-        def _on_stop_bench(self, *_args: Any) -> None:
-            stop_subprocess_safely(self.running_proc)
-
         def _tick(self) -> bool:
-            with self.lock:
-                gpu_snap = self._cached_gpu_snap
-                ram_snap = self._cached_ram_snap
-                st = self.run_state
-                step = self.current_step
-                lm = dict(self.latest_metric)
+            st = self.ctrl.snapshot()
+            gpu_snap, ram_snap = st.gpu_snap, st.ram_snap
 
             if gpu_snap is not None and gpu_snap.vram_total > 0:
                 pct = (gpu_snap.vram_used / gpu_snap.vram_total) * 100.0
                 self.lbl_vram.set_text(
                     f"{gpu_snap.vram_used / GIB:.2f} / {gpu_snap.vram_total / GIB:.2f} GB ({pct:.1f}%)"
                 )
-                self.vram_bar.set_value(pct)
-                self.spark.push(pct)
+                self.vram_bar.set_fraction(max(0.0, min(1.0, pct / 100.0)))
+                bctx = self.vram_bar.get_style_context()
+                for cls in ("bar-ok", "bar-warn", "bar-bad"):
+                    bctx.remove_class(cls)
+                bctx.add_class("bar-bad" if pct >= 90.0 else ("bar-warn" if pct >= 75.0 else "bar-ok"))
+
+                self.spark_pts.append(pct)
+                self.lbl_spark.set_text(render_sparkline(list(self.spark_pts)))
 
                 sens = []
                 if gpu_snap.temp_c is not None:
@@ -758,31 +704,32 @@ def run_gtk_hud(
             if parts:
                 self.lbl_mem2.set_text("  |  ".join(parts))
 
-            ctx = self.lbl_status.get_style_context()
+            self._render_loaded(st.loaded_models)
+
+            sctx = self.lbl_status.get_style_context()
             for c in ("status-idle", "status-run", "status-err"):
-                ctx.remove_class(c)
-            if st == "running":
+                sctx.remove_class(c)
+            if st.run_state == "running":
                 self.lbl_status.set_text("● RUN")
-                ctx.add_class("status-run")
-                self.lbl_step.set_text(step)
-                if lm:
-                    self.val_prefill.set_text(lm.get("prefill", "-"))
-                    self.val_gen.set_text(lm.get("gen", "-"))
-                    self.val_peak.set_text(lm.get("peak", "-"))
-            elif st == "error":
+                sctx.add_class("status-run")
+                self.lbl_step.set_text(st.current_step)
+                if st.latest_metric:
+                    self.val_prefill.set_text(st.latest_metric.get("prefill", "-"))
+                    self.val_gen.set_text(st.latest_metric.get("gen", "-"))
+                    self.val_peak.set_text(st.latest_metric.get("peak", "-"))
+            elif st.run_state == "error":
                 self.lbl_status.set_text("● ERR")
-                ctx.add_class("status-err")
+                sctx.add_class("status-err")
                 self.lbl_step.set_text("")
             else:
                 self.lbl_status.set_text("● LIVE")
-                ctx.add_class("status-idle")
+                sctx.add_class("status-idle")
                 self.lbl_step.set_text("")
             return True
 
         def _on_destroy(self, *_args: Any) -> None:
-            self._alive = False
             self._persist_now()
-            self._on_stop_bench()
+            self.ctrl.shutdown()
             Gtk.main_quit()
 
     signal.signal(signal.SIGINT, signal.SIG_DFL)

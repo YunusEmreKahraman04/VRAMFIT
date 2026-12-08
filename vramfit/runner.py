@@ -23,9 +23,11 @@ from .backends import (
     detect_flash_attn_style,
     is_ollama_endpoint,
     looks_like_oom,
+    pick_free_port,
     query_ollama_ps,
     run_chat_completion_stream,
     run_ollama_chat_stream,
+    unload_ollama_model,
 )
 from .hardware import GpuDevice, MemorySampler, read_ram_snapshot
 from .reports import fmt_gb, fmt_tps
@@ -235,10 +237,11 @@ def run_managed_mode(
                 log_msg(args, f"→ Testing ctx={ctx}, kv={kv_label} (target prompt ~{target_prompt} tok)...")
                 emit_event(args, "step_start", ctx=ctx, kv_cache=kv_label, target_prompt_tokens=target_prompt)
 
+                server_port = int(args.port) if int(args.port) > 0 else pick_free_port()
                 server = LlamaServerManager(
                     binary=llama_bin,
                     model_path=model_path,
-                    port=args.port,
+                    port=server_port,
                     ctx_size=ctx,
                     kv_k=kv_k,
                     kv_v=kv_v,
@@ -355,10 +358,25 @@ def run_managed_mode(
                             run_samples.append(step_r)
                             break
 
+                        # Evaluate safety per-run so --runs > 1 stops immediately on LIMIT/SPILL
+                        if tier_baseline_gen is None and step_r.gen_tps is not None and step_r.gen_tps > 0:
+                            tier_baseline_gen = step_r.gen_tps
+                        sample_stop = evaluate_step_safety(
+                            res=step_r,
+                            vram_limit_pct=args.vram_limit,
+                            gtt_spill_mb=args.gtt_spill_mb,
+                            ram_spill_mb=args.ram_spill_mb,
+                            gen_drop_pct=args.gen_drop_pct,
+                            baseline_gen_tps=tier_baseline_gen,
+                            stop_on_spill=not args.no_stop_on_spill,
+                        )
                         run_samples.append(step_r)
+                        if sample_stop or step_r.status != "OK":
+                            tier_stopped = sample_stop or step_r.status in ("OOM", "TIMEOUT", "ERROR", "LIMIT")
+                            break
 
                     res = aggregate_step_runs(run_samples)
-                    if res.status in ("OOM", "TIMEOUT", "ERROR"):
+                    if res.status in ("OOM", "TIMEOUT", "ERROR", "LIMIT"):
                         tier_stopped = True
                     else:
                         if tier_baseline_gen is None and res.gen_tps is not None and res.gen_tps > 0:
@@ -416,6 +434,15 @@ class ExternalRunner:
         self.base_vram = idle_gpu.vram_used if idle_gpu else None
         self.base_gtt = idle_gpu.gtt_used if idle_gpu else None
         self.base_ram = idle_ram.used if idle_ram else None
+
+        if idle_gpu is not None and idle_gpu.vram_total > 0:
+            idle_pct = (idle_gpu.vram_used / idle_gpu.vram_total) * 100.0
+            if idle_pct >= 30.0:
+                log_msg(
+                    args,
+                    f"[WARN] GPU VRAM is already {idle_pct:.1f}% occupied ({fmt_gb(idle_gpu.vram_used)}) before benchmark; "
+                    "Peak VRAM includes pre-existing apps/models.",
+                )
 
         self.calibrator = TokenCalibrator(self.base_url)
         if self.use_ollama:
@@ -606,6 +633,12 @@ class ExternalRunner:
         return res, stopped
 
 
+    def cleanup(self) -> None:
+        if self.use_ollama and getattr(self.args, "unload_after", False):
+            log_msg(self.args, f"[INFO] Unloading Ollama model '{self.model_name}' from VRAM (--unload-after)...")
+            unload_ollama_model(self.base_url, self.model_name)
+
+
 def run_external_mode(
     args: argparse.Namespace,
     gpu: GpuDevice | None,
@@ -619,23 +652,27 @@ def run_external_mode(
     stopped = False
     kv_lbl = args.kv_label if args.kv_label != "server" else ("ollama" if runner.use_ollama else "server")
 
-    for ctx in contexts:
-        if stopped:
-            res = BenchResult(
-                context=ctx,
-                kv_cache=kv_lbl,
-                target_prompt_tokens=max(64, int(ctx * args.fill_ratio)),
-                base_vram_bytes=runner.base_vram,
-                vram_total_bytes=gpu.vram_total if gpu else None,
-                status="SKIPPED",
-                note="Skipped after previous limit/error",
-            )
-            results.append(res)
-            emit_event(args, "step_done", result=asdict(res))
-            continue
+    try:
+        for ctx in contexts:
+            if stopped:
+                res = BenchResult(
+                    context=ctx,
+                    kv_cache=kv_lbl,
+                    target_prompt_tokens=max(64, int(ctx * args.fill_ratio)),
+                    idle_vram_bytes=runner.base_vram,
+                    base_vram_bytes=runner.base_vram,
+                    vram_total_bytes=gpu.vram_total if gpu else None,
+                    status="SKIPPED",
+                    note="Skipped after previous limit/error",
+                )
+                results.append(res)
+                emit_event(args, "step_done", result=asdict(res))
+                continue
 
-        res, stopped = runner.run_step(ctx)
-        results.append(res)
+            res, stopped = runner.run_step(ctx)
+            results.append(res)
+    finally:
+        runner.cleanup()
 
     return results
 
@@ -659,29 +696,32 @@ def run_find_max_external(args: argparse.Namespace, gpu: GpuDevice | None) -> li
         tested[ctx_val] = r
         return r
 
-    r_lo = probe(lo)
-    if r_lo.status != "OK":
-        return [r_lo]
-    best_ok = lo
+    try:
+        r_lo = probe(lo)
+        if r_lo.status != "OK":
+            return [r_lo]
+        best_ok = lo
 
-    r_hi = probe(hi)
-    if r_hi.status == "OK":
+        r_hi = probe(hi)
+        if r_hi.status == "OK":
+            return [tested[k] for k in sorted(tested.keys())]
+
+        cur_lo = best_ok
+        cur_hi = hi
+        while cur_hi - cur_lo > step:
+            mid = ((cur_lo + cur_hi) // 2 // step) * step
+            if mid <= cur_lo:
+                mid = cur_lo + step
+            if mid >= cur_hi:
+                break
+            r_mid = probe(mid)
+            if r_mid.status == "OK":
+                cur_lo = mid
+                best_ok = mid
+            else:
+                cur_hi = mid
+
+        log_msg(args, f"[--find-max] Maximum safe context: {best_ok} (±{step} tok)")
         return [tested[k] for k in sorted(tested.keys())]
-
-    cur_lo = best_ok
-    cur_hi = hi
-    while cur_hi - cur_lo > step:
-        mid = ((cur_lo + cur_hi) // 2 // step) * step
-        if mid <= cur_lo:
-            mid = cur_lo + step
-        if mid >= cur_hi:
-            break
-        r_mid = probe(mid)
-        if r_mid.status == "OK":
-            cur_lo = mid
-            best_ok = mid
-        else:
-            cur_hi = mid
-
-    log_msg(args, f"[--find-max] Maximum safe context: {best_ok} (±{step} tok)")
-    return [tested[k] for k in sorted(tested.keys())]
+    finally:
+        runner.cleanup()

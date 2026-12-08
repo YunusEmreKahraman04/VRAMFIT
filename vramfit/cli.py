@@ -32,7 +32,7 @@ from . import (
     GIB,
     __version__,
 )
-from .backends import detect_endpoint_model_name
+from .backends import detect_endpoint_model_name, is_local_url
 from .hardware import GpuDevice, RamSnapshot, auto_contexts_for_gpu, discover_gpus, read_ram_snapshot, select_gpu
 from .reports import (
     fmt_gb,
@@ -116,6 +116,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ctx-step", type=int, default=1024, help="Granularity step for --find-max (default: 1024).")
     p.add_argument("--no-warmup", action="store_true", help="Skip the short pre-benchmark warmup request.")
     p.add_argument("--no-think", action="store_true", help="Send think:false for Ollama reasoning models (e.g. qwen3).")
+    p.add_argument("--unload-after", action="store_true", help="Unload Ollama model from VRAM (keep_alive=0) when finished.")
+    p.add_argument("--force-local-gpu", action="store_true", help="Measure local GPU VRAM even when --url points to a remote host.")
     p.add_argument("--runs", type=int, default=1, help="Timed runs per step for median throughput (1-10, default: 1).")
     p.add_argument("--jsonl-events", action="store_true", help="Emit machine-readable JSONL progress events on stdout.")
     p.add_argument("--debug", action="store_true", help="Enable structured debug logging to stderr.")
@@ -196,6 +198,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     ram = read_ram_snapshot()
+
+    # Safeguard: don't mix local GPU VRAM with a remote server's throughput
+    if args.url and not is_local_url(args.url) and not args.force_local_gpu and gpu is not None:
+        log_msg(
+            args,
+            f"[WARN] Remote endpoint detected ({args.url}) — disabling local GPU VRAM monitoring (speed-only mode). "
+            "Pass --force-local-gpu to override.",
+        )
+        gpu = None
+
     if not args.jsonl_events:
         print_hardware_banner(gpus, gpu, ram, args.vram_limit)
 
@@ -326,3 +338,7 @@ def main(argv: list[str] | None = None) -> int:
             log_msg(args, f"[INFO] Markdown report saved: {md_path}")
 
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

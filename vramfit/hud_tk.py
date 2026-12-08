@@ -1,22 +1,15 @@
-"""Cross-platform Tkinter sticky-note HUD (Windows / macOS / Linux fallback)."""
+"""Thin cross-platform Tkinter floating sticky-note HUD view backed by HudController."""
 
 from __future__ import annotations
 
 import collections
-import http.client
 import json
 import logging
-import subprocess
-import threading
-import time
 from pathlib import Path
 from typing import Any
 
 from . import GIB
-from .backends import http_json_get, query_ollama_ps, unload_ollama_model
-from .hardware import GpuSnapshot, RamSnapshot, discover_gpus, read_ram_snapshot, select_gpu, subprocess_no_window_kwargs
 from .hud_common import (
-    build_bench_cmd,
     clamp_position,
     format_mini_table,
     list_json_reports,
@@ -24,8 +17,8 @@ from .hud_common import (
     render_sparkline,
     save_hud_config,
     short_gpu_name,
-    stop_subprocess_safely,
 )
+from .hud_controller import HudController
 from .reports import fmt_gb, fmt_tps, format_markdown_report
 
 logger = logging.getLogger(__name__)
@@ -49,29 +42,19 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
 
     class VramfitTkHud:
         def __init__(self) -> None:
-            self.endpoint_url = endpoint_url.rstrip("/")
-            self.gpus = discover_gpus()
-            self.gpu = select_gpu(self.gpus, gpu_selector)
-
             saved = load_hud_config()
+            initial_url = endpoint_url or str(saved.get("endpoint_url") or "http://127.0.0.1:11434")
+            self.ctrl = HudController(endpoint_url=initial_url, gpu_selector=gpu_selector)
+
             self.pinned: bool = bool(saved.get("pinned", True))
             self.expanded: bool = bool(saved.get("expanded", False))
             self.alpha_mode: int = int(saved.get("alpha_mode", 0)) % 3
             self.alphas = (0.86, 0.72, 0.96)
             self.saved_pos = (int(saved["x"]), int(saved["y"])) if ("x" in saved and "y" in saved) else None
-
-            self.running_proc: subprocess.Popen[str] | None = None
-            self.run_state = "idle"
-            self.current_step = ""
-            self.latest_metric: dict[str, Any] = {}
+            self.spark_pts: collections.deque[float] = collections.deque([0.0] * 36, maxlen=36)
             self.active_report: dict[str, Any] | None = None
             self.report_paths: list[Path] = []
-            self.loaded_models: list[dict[str, Any]] = []
-            self._cached_gpu_snap: GpuSnapshot | None = self.gpu.read() if self.gpu else None
-            self._cached_ram_snap: RamSnapshot | None = read_ram_snapshot()
-            self.spark_pts: collections.deque[float] = collections.deque([0.0] * 36, maxlen=36)
             self._alive = True
-            self.lock = threading.Lock()
             self._drag_x = 0
             self._drag_y = 0
 
@@ -87,7 +70,7 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
 
             self._build_ui()
             self._load_reports_and_latest()
-            self._refresh_models_async()
+            self._trigger_model_refresh()
 
             self.root.update_idletasks()
             if self.saved_pos is not None:
@@ -106,11 +89,8 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
                 self._snap_corner("right")
 
             self._tick()
-            threading.Thread(target=self._telemetry_loop, daemon=True).start()
-            threading.Thread(target=self._ollama_ps_loop, daemon=True).start()
 
         def _build_ui(self) -> None:
-            # Double-contour outer/inner frame so widget stands out over white backgrounds
             outer = tk.Frame(self.root, bg=BORDER_OUT, padx=2, pady=2)
             outer.pack(fill="both", expand=True)
             rim = tk.Frame(outer, bg=BORDER_IN, padx=1, pady=1)
@@ -123,7 +103,6 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
                 w.bind("<B1-Motion>", self._do_drag)
                 w.bind("<ButtonRelease-1>", lambda _e: self._persist())
 
-            # Top bar
             top = tk.Frame(self.body, bg=BG)
             top.pack(fill="x")
             top.bind("<ButtonPress-1>", self._start_drag)
@@ -142,32 +121,21 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
                 ("◐", self._cycle_alpha),
             ):
                 b = tk.Button(
-                    top,
-                    text=txt,
-                    command=cmd,
-                    bg=BOX_BG,
-                    fg=TEXT,
-                    activebackground="#1e293b",
-                    activeforeground="#ffffff",
-                    relief="flat",
-                    bd=0,
-                    padx=5,
-                    pady=0,
-                    font=("TkDefaultFont", 9),
+                    top, text=txt, command=cmd, bg=BOX_BG, fg=TEXT,
+                    activebackground="#1e293b", activeforeground="#ffffff",
+                    relief="flat", bd=0, padx=5, pady=0, font=("TkDefaultFont", 9),
                 )
                 b.pack(side="right", padx=1)
                 if txt in ("▴", "▾"):
                     self.btn_expand = b
 
-            # GPU + sensors
             gpu_row = tk.Frame(self.body, bg=BG)
             gpu_row.pack(fill="x", pady=(4, 2))
-            gpu_txt = f"{short_gpu_name(self.gpu.name)} · {self.gpu.vram_total / GIB:.0f}G" if self.gpu else "No GPU sensor"
-            tk.Label(gpu_row, text=gpu_txt, fg=MUTED, bg=BG, font=("TkDefaultFont", 8)).pack(side="left")
+            self.lbl_gpu = tk.Label(gpu_row, text=self._gpu_header_text(), fg=MUTED, bg=BG, font=("TkDefaultFont", 8))
+            self.lbl_gpu.pack(side="left")
             self.lbl_sensors = tk.Label(gpu_row, text="", fg="#7dd3fc", bg=BG, font=("TkFixedFont", 8, "bold"))
             self.lbl_sensors.pack(side="right")
 
-            # VRAM header + canvas bar
             vrow = tk.Frame(self.body, bg=BG)
             vrow.pack(fill="x")
             tk.Label(vrow, text="VRAM", fg=MUTED, bg=BG, font=("TkDefaultFont", 8)).pack(side="left")
@@ -178,32 +146,25 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
             self.vram_canvas.pack(fill="x", pady=(2, 4))
             self.vram_rect = self.vram_canvas.create_rectangle(0, 0, 0, 8, fill=OK, width=0)
 
-            self.lbl_spark = tk.Label(
-                self.body, text="▁" * 36, fg=ACCENT, bg=BOX_BG, anchor="w", padx=4, font=("TkFixedFont", 9)
-            )
+            self.lbl_spark = tk.Label(self.body, text="▁" * 36, fg=ACCENT, bg=BOX_BG, anchor="w", padx=4, font=("TkFixedFont", 9))
             self.lbl_spark.pack(fill="x", pady=(0, 3))
 
             self.lbl_mem2 = tk.Label(self.body, text="RAM: -", fg=MUTED, bg=BG, anchor="w", font=("TkFixedFont", 8))
             self.lbl_mem2.pack(fill="x")
 
-            # Ollama loaded row + eject
             lrow = tk.Frame(self.body, bg=BOX_BG, padx=5, pady=3, highlightthickness=1, highlightbackground="#1e3a5f")
             lrow.pack(fill="x", pady=(4, 4))
             self.lbl_loaded = tk.Label(lrow, text="Ollama: checking...", fg="#94a3b8", bg=BOX_BG, anchor="w", font=("TkFixedFont", 8))
             self.lbl_loaded.pack(side="left", fill="x", expand=True)
-            self.btn_eject = tk.Button(
-                lrow, text="⏏", command=self._on_eject, bg=BG, fg=WARN, relief="flat", bd=0, padx=5, state="disabled"
-            )
+            self.btn_eject = tk.Button(lrow, text="⏏", command=self._on_eject, bg=BG, fg=WARN, relief="flat", bd=0, padx=5, state="disabled")
             self.btn_eject.pack(side="right")
 
-            # 3-stat boxes
             srow = tk.Frame(self.body, bg=BG)
             srow.pack(fill="x", pady=(1, 3))
             self.val_prefill = self._stat_box(srow, "PREFILL")
             self.val_gen = self._stat_box(srow, "GEN")
             self.val_peak = self._stat_box(srow, "PEAK")
 
-            # Sweet spot + step
             frow = tk.Frame(self.body, bg=BG)
             frow.pack(fill="x")
             self.lbl_sweet = tk.Label(frow, text="★ No report yet", fg=SWEET, bg=BG, font=("TkDefaultFont", 8, "bold"))
@@ -213,6 +174,25 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
 
             # Expandable drawer
             self.drawer = tk.Frame(self.body, bg=BG, pady=6)
+            urow = tk.Frame(self.drawer, bg=BG)
+            urow.pack(fill="x", pady=(0, 4))
+            self.url_var = tk.StringVar(value=self.ctrl.endpoint_url)
+            ent = tk.Entry(urow, textvariable=self.url_var, bg=BOX_BG, fg=TEXT, insertbackground=TEXT, relief="flat")
+            ent.pack(side="left", fill="x", expand=True, padx=(0, 4))
+            ent.bind("<Return>", lambda _e: self._on_apply_url())
+            tk.Button(urow, text="↻", command=self._on_apply_url, bg=BOX_BG, fg=TEXT, relief="flat", padx=5).pack(side="right")
+
+            if len(self.ctrl.gpus) > 1:
+                self.gpu_var = tk.StringVar(value=self.ctrl.gpu.id if self.ctrl.gpu else "")
+                cmb_g = ttk.Combobox(
+                    self.drawer,
+                    textvariable=self.gpu_var,
+                    values=[g.id for g in self.ctrl.gpus],
+                    state="readonly",
+                )
+                cmb_g.pack(fill="x", pady=(0, 4))
+                cmb_g.bind("<<ComboboxSelected>>", self._on_gpu_changed)
+
             r1 = tk.Frame(self.drawer, bg=BG)
             r1.pack(fill="x", pady=(0, 4))
             self.model_var = tk.StringVar(value="qwen3:14b")
@@ -228,7 +208,7 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
             r2.pack(fill="x", pady=(0, 4))
             self.btn_start = tk.Button(r2, text="▶ Run", command=self._on_start, bg=ACCENT, fg="#06131f", relief="flat", padx=8)
             self.btn_start.pack(side="left", padx=(0, 4))
-            self.btn_stop = tk.Button(r2, text="■ Stop", command=self._on_stop, bg=BAD, fg="#ffffff", relief="flat", padx=8)
+            self.btn_stop = tk.Button(r2, text="■ Stop", command=self.ctrl.stop_bench, bg=BAD, fg="#ffffff", relief="flat", padx=8)
             self.report_var = tk.StringVar()
             self.cmb_report = ttk.Combobox(r2, textvariable=self.report_var, state="readonly", width=14)
             self.cmb_report.pack(side="left", fill="x", expand=True, padx=(0, 4))
@@ -237,19 +217,16 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
             self.btn_md.pack(side="right")
 
             self.lbl_table = tk.Label(
-                self.drawer,
-                text="No measurements yet.",
-                fg=TEXT,
-                bg=BOX_BG,
-                justify="left",
-                anchor="nw",
-                padx=6,
-                pady=5,
-                font=("TkFixedFont", 8),
+                self.drawer, text="No measurements yet.", fg=TEXT, bg=BOX_BG,
+                justify="left", anchor="nw", padx=6, pady=5, font=("TkFixedFont", 8),
             )
             self.lbl_table.pack(fill="x")
             if self.expanded:
                 self.drawer.pack(fill="x")
+
+        def _gpu_header_text(self) -> str:
+            g = self.ctrl.gpu
+            return f"{short_gpu_name(g.name)} · {g.vram_total / GIB:.0f}G" if g else "No GPU sensor"
 
         def _stat_box(self, parent: tk.Frame, title: str) -> tk.Label:
             f = tk.Frame(parent, bg=BOX_BG, padx=6, pady=4, highlightthickness=1, highlightbackground=BORDER_IN)
@@ -260,8 +237,7 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
             return v
 
         def _start_drag(self, ev: Any) -> None:
-            self._drag_x = ev.x
-            self._drag_y = ev.y
+            self._drag_x, self._drag_y = ev.x, ev.y
 
         def _do_drag(self, ev: Any) -> None:
             x = self.root.winfo_x() + ev.x - self._drag_x
@@ -307,27 +283,32 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
                     "pinned": self.pinned,
                     "alpha_mode": self.alpha_mode,
                     "expanded": self.expanded,
+                    "endpoint_url": self.ctrl.endpoint_url,
                 }
             )
 
-        def _telemetry_loop(self) -> None:
-            """Poll GPU & RAM off the main Tk thread so nvidia-smi never freezes dragging."""
-            interval = 1.0 if (self.gpu and self.gpu.vendor == "nvidia") else 0.6
-            while self._alive:
-                g_snap = self.gpu.read() if self.gpu else None
-                r_snap = read_ram_snapshot()
-                with self.lock:
-                    self._cached_gpu_snap = g_snap
-                    self._cached_ram_snap = r_snap
-                time.sleep(interval)
+        def _on_apply_url(self) -> None:
+            clean = self.ctrl.set_endpoint_url(self.url_var.get())
+            self.url_var.set(clean)
+            self._persist()
+            self._trigger_model_refresh()
 
-        def _ollama_ps_loop(self) -> None:
-            while self._alive:
-                models = query_ollama_ps(self.endpoint_url, timeout=2.0)
-                with self.lock:
-                    self.loaded_models = models
-                self.root.after(0, self._render_loaded, models)
-                time.sleep(2.0)
+        def _on_gpu_changed(self, _ev: Any) -> None:
+            self.ctrl.set_gpu_by_id(self.gpu_var.get())
+            self.lbl_gpu.configure(text=self._gpu_header_text())
+
+        def _trigger_model_refresh(self) -> None:
+            self.ctrl.refresh_models_async(lambda m: self.root.after(0, self._set_models, m or ["qwen3:14b"]))
+
+        def _set_models(self, models: list[str]) -> None:
+            self.cmb_model["values"] = models
+            pick = next((m for m in models if "qwen3:14b" in m), models[0])
+            self.model_var.set(pick)
+
+        def _on_eject(self) -> None:
+            if self.ctrl.unload_models_async(lambda m: self.root.after(0, self._render_loaded, m)):
+                self.btn_eject.configure(state="disabled")
+                self.lbl_loaded.configure(text="Unloading VRAM...")
 
         def _render_loaded(self, models: list[dict[str, Any]]) -> None:
             if not models:
@@ -343,23 +324,6 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
                 self.lbl_loaded.configure(text=f"● {m['name']} · 100% GPU ({gb:.1f}G)", fg=OK)
             self.btn_eject.configure(state="normal")
 
-        def _on_eject(self) -> None:
-            with self.lock:
-                names = [m["name"] for m in self.loaded_models if m.get("name")]
-            if not names:
-                return
-            self.btn_eject.configure(state="disabled")
-            self.lbl_loaded.configure(text="Unloading VRAM...")
-
-            def worker() -> None:
-                for n in names:
-                    unload_ollama_model(self.endpoint_url, n)
-                time.sleep(0.4)
-                models = query_ollama_ps(self.endpoint_url, timeout=2.0)
-                self.root.after(0, self._render_loaded, models)
-
-            threading.Thread(target=worker, daemon=True).start()
-
         def _on_copy_md(self) -> None:
             if not self.active_report:
                 return
@@ -367,24 +331,6 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
             self.root.clipboard_append(format_markdown_report(self.active_report))
             self.btn_md.configure(text="✓ MD")
             self.root.after(1500, lambda: self.btn_md.configure(text="📋 MD"))
-
-        def _refresh_models_async(self) -> None:
-            def worker() -> None:
-                models: list[str] = []
-                try:
-                    st, data = http_json_get(f"{self.endpoint_url}/v1/models", timeout=3.0)
-                    if st == 200 and isinstance(data, dict):
-                        models = [str(x["id"]) for x in (data.get("data") or []) if isinstance(x, dict) and x.get("id")]
-                except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
-                    logger.debug("Tk HUD model refresh failed: %s", exc)
-                self.root.after(0, self._set_models, models or ["qwen3:14b"])
-
-            threading.Thread(target=worker, daemon=True).start()
-
-        def _set_models(self, models: list[str]) -> None:
-            self.cmb_model["values"] = models
-            pick = next((m for m in models if "qwen3:14b" in m), models[0])
-            self.model_var.set(pick)
 
         def _load_reports_and_latest(self, select_name: str | None = None) -> None:
             self.report_paths = list_json_reports()
@@ -423,75 +369,30 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
             self.lbl_table.configure(text=format_mini_table(results, sw))
 
         def _on_start(self) -> None:
-            if self.running_proc is not None and self.running_proc.poll() is None:
-                return
-            cmd, out_path = build_bench_cmd(
-                self.endpoint_url, self.model_var.get() or "qwen3:14b", self.preset_var.get(), self.gpu.id if self.gpu else None
+            model = self.model_var.get() or "qwen3:14b"
+            preset = self.preset_var.get()
+            started = self.ctrl.start_bench(
+                model=model,
+                preset=preset,
+                on_table=lambda txt: self.root.after(0, lambda t=txt: self.lbl_table.configure(text=t)),
+                on_finish=lambda rc, out_p: self.root.after(0, self._on_finished, rc, out_p),
             )
-            self.run_state = "running"
-            self.current_step = "Starting..."
-            self.btn_start.pack_forget()
-            self.btn_stop.pack(side="left", padx=(0, 4), before=self.cmb_report)
-            self.lbl_table.configure(text=f"Running: {self.model_var.get()} ({self.preset_var.get()})\n...")
-            self.running_proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,
-                **subprocess_no_window_kwargs(),
-            )
-            threading.Thread(target=self._watch_bench, args=(self.running_proc, out_path), daemon=True).start()
+            if started:
+                self.btn_start.pack_forget()
+                self.btn_stop.pack(side="left", padx=(0, 4), before=self.cmb_report)
+                self.lbl_table.configure(text=f"Running: {model} ({preset})\n...")
 
-        def _watch_bench(self, proc: subprocess.Popen[str], out_path: Path) -> None:
-            assert proc.stdout is not None
-            live_rows: list[dict[str, Any]] = []
-            for raw in proc.stdout:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if ev.get("event") == "step_start":
-                    with self.lock:
-                        self.current_step = f"ctx={ev.get('ctx')}"
-                elif ev.get("event") == "step_done" and isinstance(ev.get("result"), dict):
-                    r = ev["result"]
-                    live_rows.append(r)
-                    with self.lock:
-                        self.latest_metric = {
-                            "prefill": fmt_tps(r.get("prefill_tps")),
-                            "gen": fmt_tps(r.get("gen_tps")),
-                            "peak": fmt_gb(r.get("peak_vram_bytes")),
-                        }
-                    table_txt = format_mini_table(live_rows)
-                    self.root.after(0, lambda t=table_txt: self.lbl_table.configure(text=t))
-            rc = proc.wait()
-            self.root.after(0, self._on_finished, rc, out_path)
-
-        def _on_finished(self, rc: int, out_path: Path) -> None:
-            self.running_proc = None
-            self.run_state = "idle" if rc == 0 else "error"
-            self.current_step = ""
+        def _on_finished(self, _rc: int, out_path: Path) -> None:
             self.btn_stop.pack_forget()
             self.btn_start.pack(side="left", padx=(0, 4), before=self.cmb_report)
             if out_path.is_file():
                 self._load_reports_and_latest(select_name=out_path.name)
 
-        def _on_stop(self) -> None:
-            stop_subprocess_safely(self.running_proc)
-
         def _tick(self) -> None:
             if not self._alive:
                 return
-            with self.lock:
-                gpu_snap = self._cached_gpu_snap
-                ram_snap = self._cached_ram_snap
-                st = self.run_state
-                step = self.current_step
-                lm = dict(self.latest_metric)
+            st = self.ctrl.snapshot()
+            gpu_snap, ram_snap = st.gpu_snap, st.ram_snap
 
             if gpu_snap is not None and gpu_snap.vram_total > 0:
                 pct = (gpu_snap.vram_used / gpu_snap.vram_total) * 100.0
@@ -522,14 +423,16 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
             if parts:
                 self.lbl_mem2.configure(text="  |  ".join(parts))
 
-            if st == "running":
+            self._render_loaded(st.loaded_models)
+
+            if st.run_state == "running":
                 self.lbl_status.configure(text="● RUN", fg=WARN)
-                self.lbl_step.configure(text=step)
-                if lm:
-                    self.val_prefill.configure(text=lm.get("prefill", "-"))
-                    self.val_gen.configure(text=lm.get("gen", "-"))
-                    self.val_peak.configure(text=lm.get("peak", "-"))
-            elif st == "error":
+                self.lbl_step.configure(text=st.current_step)
+                if st.latest_metric:
+                    self.val_prefill.configure(text=st.latest_metric.get("prefill", "-"))
+                    self.val_gen.configure(text=st.latest_metric.get("gen", "-"))
+                    self.val_peak.configure(text=st.latest_metric.get("peak", "-"))
+            elif st.run_state == "error":
                 self.lbl_status.configure(text="● ERR", fg=BAD)
                 self.lbl_step.configure(text="")
             else:
@@ -541,7 +444,7 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
         def _close(self) -> None:
             self._alive = False
             self._persist()
-            self._on_stop()
+            self.ctrl.shutdown()
             self.root.destroy()
 
         def run(self) -> int:

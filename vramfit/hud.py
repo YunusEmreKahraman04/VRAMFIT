@@ -33,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="vramfit-hud",
         description="vramfit desktop sticky-note performance HUD (Linux GTK3 / Windows & macOS Tkinter).",
     )
-    p.add_argument("--url", default="http://127.0.0.1:11434", help="Local LLM server URL (default: http://127.0.0.1:11434)")
+    p.add_argument("--url", default="", help="Local LLM server URL (default: last used or http://127.0.0.1:11434)")
     p.add_argument("--gpu", default=None, help="Select specific GPU (default: highest-VRAM discrete GPU)")
     p.add_argument(
         "--backend",
@@ -46,16 +46,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Install Linux application menu entry (~/.local/share/applications/vramfit.desktop).",
     )
-    p.add_argument(
-        "--screenshot",
-        default=None,
-        help="Capture HUD window screenshot to a PNG path and exit (GTK3).",
-    )
+    p.add_argument("--screenshot", default=None, help="Capture HUD PNG screenshot and exit (GTK3).")
+    p.add_argument("--record-gif", default=None, help="Record a short animated HUD GIF and exit (GTK3 + Pillow).")
     p.add_argument("--expanded", action="store_true", help="Start with the results drawer expanded.")
     args = p.parse_args(argv)
 
     if args.install_desktop:
-        path = install_desktop_entry(args.url)
+        path = install_desktop_entry(args.url or "http://127.0.0.1:11434")
         print(f"[OK] Desktop launcher installed: {path}")
         return 0
 
@@ -68,10 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         elif _has_gtk3():
             backend = "gtk"
         else:
-            print(
-                "[ERROR] Neither GTK3 (python3-gi) nor Tkinter (python3-tk) is available.",
-                file=sys.stderr,
-            )
+            print("[ERROR] Neither GTK3 (python3-gi) nor Tkinter (python3-tk) is available.", file=sys.stderr)
             return 2
 
     if backend == "gtk":
@@ -81,9 +75,14 @@ def main(argv: list[str] | None = None) -> int:
             endpoint_url=args.url,
             gpu_selector=args.gpu,
             screenshot_path=args.screenshot,
+            record_gif_path=args.record_gif,
             force_expanded=args.expanded,
         )
 
     from .hud_tk import run_tk_hud
 
     return run_tk_hud(endpoint_url=args.url, gpu_selector=args.gpu)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

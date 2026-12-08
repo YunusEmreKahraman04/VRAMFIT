@@ -75,6 +75,20 @@ def looks_like_oom(text: str) -> bool:
     return any(pat in low for pat in _OOM_PATTERNS)
 
 
+def is_local_url(url: str) -> bool:
+    """Return True if URL targets localhost / loopback (safe to pair with local GPU VRAM)."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").strip().lower()
+    return host in ("", "localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+
+def pick_free_port(host: str = "127.0.0.1") -> int:
+    """Bind an ephemeral TCP port and return an available port number."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
 def _open_http_connection(url: str, timeout: float) -> tuple[http.client.HTTPConnection, str]:
     parsed = urllib.parse.urlparse(url)
     host = parsed.hostname or "127.0.0.1"

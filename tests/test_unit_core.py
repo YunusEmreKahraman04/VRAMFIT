@@ -13,8 +13,17 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from vramfit import GIB, MIB  # noqa: E402
-from vramfit.hardware import parse_nvidia_smi_csv_line, read_amd_sysfs_dir, select_gpu, GpuDevice  # noqa: E402
-from vramfit.hud_common import build_bench_cmd, clamp_position, default_reports_dir, format_mini_table, render_sparkline  # noqa: E402
+from vramfit.backends import is_local_url, pick_free_port  # noqa: E402
+from vramfit.hardware import GpuDevice, parse_nvidia_smi_csv_line, read_amd_sysfs_dir, select_gpu  # noqa: E402
+from vramfit.hud_common import (  # noqa: E402
+    build_bench_cmd,
+    build_bench_env,
+    clamp_position,
+    default_reports_dir,
+    format_mini_table,
+    render_sparkline,
+)
+from vramfit.hud_controller import HudController  # noqa: E402
 from vramfit.runner import BenchResult, aggregate_step_runs  # noqa: E402
 
 
@@ -166,6 +175,36 @@ class TestHudCommonAndAggregation(unittest.TestCase):
         for bad_args in (["--runs", "0"], ["--runs", "25"], ["--fill-ratio", "0.99"], ["--gpu", "does-not-exist-999"]):
             proc = subprocess.run([sys.executable, bench, *bad_args], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 2, f"Expected exit 2 for {bad_args}, got {proc.returncode}")
+
+    def test_local_url_and_free_port(self) -> None:
+        self.assertTrue(is_local_url("http://127.0.0.1:11434"))
+        self.assertTrue(is_local_url("http://localhost:8080"))
+        self.assertTrue(is_local_url("http://[::1]:11434"))
+        self.assertFalse(is_local_url("http://192.168.1.50:11434"))
+        self.assertFalse(is_local_url("https://api.example.com/v1"))
+        port = pick_free_port()
+        self.assertGreater(port, 1024)
+        self.assertLess(port, 65536)
+
+    def test_build_bench_env_resolves_from_unrelated_cwd(self) -> None:
+        # Regression test: launching `-m vramfit.cli` from /tmp must work without pip install
+        proc = subprocess.run(
+            [sys.executable, "-m", "vramfit.cli", "--version"],
+            cwd=tempfile.gettempdir(),
+            env=build_bench_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("vramfit", proc.stdout)
+
+    def test_hud_controller_url_normalization_and_snapshot(self) -> None:
+        ctrl = HudController(endpoint_url="http://127.0.0.1:11434", start_threads=False)
+        self.assertEqual(ctrl.set_endpoint_url("127.0.0.1:8080/"), "http://127.0.0.1:8080")
+        snap = ctrl.snapshot()
+        self.assertEqual(snap.run_state, "idle")
+        ctrl.shutdown()
 
 
 if __name__ == "__main__":
