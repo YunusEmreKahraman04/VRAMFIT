@@ -74,7 +74,7 @@ DEFAULT_SAMPLE_INTERVAL_SEC = 0.05    # Arka plan peak VRAM örnekleme aralığ�
 # VERİ MODELLERİ
 # =============================================================================
 
-VRAMFIT_VERSION = "0.2.0"
+VRAMFIT_VERSION = "0.2.1"
 
 MIB = 1024 * 1024
 GIB = 1024 * 1024 * 1024
@@ -153,8 +153,9 @@ class BenchResult:
     peak_temp_c: float | None = None
     peak_power_w: float | None = None
     gpu_split_pct: float | None = None
+    reported_context_length: int | None = None
     timing_source: str = ""          # "llama_timings" | "ollama_native" | "stream_ttft" | "wall_clock"
-    status: str = "OK"               # OK | SPILL | CPU_SPLIT | TRUNCATED | LIMIT | OOM | TIMEOUT | ERROR | SKIPPED
+    status: str = "OK"               # OK | SPILL | CPU_SPLIT | CAPPED | TRUNCATED | LIMIT | OOM | TIMEOUT | ERROR | SKIPPED
     note: str = ""
     kv_k: str | None = None
     kv_v: str | None = None
@@ -985,6 +986,7 @@ def run_ollama_chat_stream(
     max_tokens: int,
     model_name: str,
     timeout: float,
+    no_think: bool = False,
 ) -> CompletionMetrics:
     """
     Ollama native /api/chat endpoint'ini kullanır.
@@ -1003,6 +1005,8 @@ def run_ollama_chat_stream(
             "temperature": 0.0,
         },
     }
+    if no_think:
+        payload["think"] = False
 
     metrics = CompletionMetrics()
     conn, path = _open_http_connection(url, timeout)
@@ -1465,6 +1469,30 @@ def _evaluate_step_safety(
     return False
 
 
+def _log(args: argparse.Namespace, msg: str) -> None:
+    """--jsonl-events aktifken insan-okunur logları stderr'e yazar; stdout saf JSONL kalır."""
+    stream = sys.stderr if getattr(args, "jsonl_events", False) else sys.stdout
+    print(msg, file=stream, flush=True)
+
+
+def _emit_event(args: argparse.Namespace, event: str, **payload: Any) -> None:
+    if not getattr(args, "jsonl_events", False):
+        return
+    obj = {"event": event, **payload}
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def _check_early_eos_note(res: BenchResult, max_tokens: int) -> None:
+    if (
+        res.status == "OK"
+        and res.generated_tokens is not None
+        and max_tokens >= 32
+        and res.generated_tokens < max(8, int(max_tokens * 0.25))
+    ):
+        extra = f"kısa çıktı ({res.generated_tokens}/{max_tokens} tok)"
+        res.note = f"{res.note}; {extra}" if res.note else extra
+
+
 def run_managed_mode(
     args: argparse.Namespace,
     gpu: GpuDevice | None,
@@ -1529,7 +1557,8 @@ def run_managed_mode(
                     results.append(res)
                     continue
 
-                print(f"→ Test ediliyor: ctx={ctx}, kv={kv_label} (hedef prompt ~{target_prompt} tok)...", flush=True)
+                _log(args, f"→ Test ediliyor: ctx={ctx}, kv={kv_label} (hedef prompt ~{target_prompt} tok)...")
+                _emit_event(args, "step_start", ctx=ctx, kv_cache=kv_label, target_prompt_tokens=target_prompt)
 
                 server = LlamaServerManager(
                     binary=llama_bin,
@@ -1635,14 +1664,16 @@ def run_managed_mode(
                             baseline_gen_tps=tier_baseline_gen,
                             stop_on_spill=not args.no_stop_on_spill,
                         )
+                        _check_early_eos_note(res, args.max_tokens)
 
                     results.append(res)
+                    _emit_event(args, "step_done", result=asdict(res))
                     mark = "✓" if res.status == "OK" else "✗"
-                    print(
+                    _log(
+                        args,
                         f"   {mark} {res.status} | Peak: {fmt_gb(res.peak_vram_bytes)} "
                         f"({f'{res.vram_peak_pct:.1f}%' if res.vram_peak_pct is not None else '-'}) | "
                         f"Prefill: {fmt_tps(res.prefill_tps)} | Gen: {fmt_tps(res.gen_tps)}",
-                        flush=True,
                     )
 
                 finally:
@@ -1655,69 +1686,107 @@ def run_managed_mode(
     return results
 
 
-def run_external_mode(
-    args: argparse.Namespace,
-    gpu: GpuDevice | None,
-    contexts: list[int],
-) -> list[BenchResult]:
-    base_url = args.url.rstrip("/")
-    use_ollama = args.backend == "ollama" or (args.backend == "auto" and is_ollama_endpoint(base_url))
-    model_name = args.model_name or detect_endpoint_model_name(base_url) or "local-model"
-    backend_label = "Ollama native (/api/chat, num_ctx aktif)" if use_ollama else "OpenAI-uyumlu (/v1/chat/completions)"
-    print(f"[Harici Endpoint] {base_url} | Backend: {backend_label} | Model: {model_name}", flush=True)
+class ExternalRunner:
+    """
+    Harici endpoint ölçümlerinde kalibratör, boşta bellek referansı (GTT/RAM),
+    baseline generation hızı ve warmup durumunu tüm adımlar boyunca korur.
+    Hem normal tarama hem --find-max ikili araması bu sınıfı kullanır.
+    """
 
-    idle_gpu = gpu.read() if gpu else None
-    idle_ram = read_ram_snapshot()
-    base_vram = idle_gpu.vram_used if idle_gpu else None
-    base_gtt = idle_gpu.gtt_used if idle_gpu else None
-    base_ram = idle_ram.used if idle_ram else None
+    def __init__(self, args: argparse.Namespace, gpu: GpuDevice | None) -> None:
+        self.args = args
+        self.gpu = gpu
+        self.base_url = args.url.rstrip("/")
+        self.use_ollama = args.backend == "ollama" or (
+            args.backend == "auto" and is_ollama_endpoint(self.base_url)
+        )
+        self.model_name = args.model_name or detect_endpoint_model_name(self.base_url) or "local-model"
+        backend_label = (
+            "Ollama native (/api/chat, num_ctx aktif)"
+            if self.use_ollama
+            else "OpenAI-uyumlu (/v1/chat/completions)"
+        )
+        _log(args, f"[Harici Endpoint] {self.base_url} | Backend: {backend_label} | Model: {self.model_name}")
 
-    calibrator = TokenCalibrator(base_url)
-    if use_ollama:
-        calibrator._tokenize_supported = False
-    else:
-        calibrator.calibrate_if_possible()
+        idle_gpu = gpu.read() if gpu else None
+        idle_ram = read_ram_snapshot()
+        self.base_vram = idle_gpu.vram_used if idle_gpu else None
+        self.base_gtt = idle_gpu.gtt_used if idle_gpu else None
+        self.base_ram = idle_ram.used if idle_ram else None
 
-    results: list[BenchResult] = []
-    stopped = False
-    baseline_gen: float | None = None
+        self.calibrator = TokenCalibrator(self.base_url)
+        if self.use_ollama:
+            self.calibrator._tokenize_supported = False
+        else:
+            self.calibrator.calibrate_if_possible()
 
-    for ctx in contexts:
+        self.baseline_gen: float | None = None
+        self._warmed_up = False
+
+    def warmup(self, ctx_hint: int) -> None:
+        if self._warmed_up or getattr(self.args, "no_warmup", False):
+            return
+        self._warmed_up = True
+        _log(self.args, "→ Warmup isteği gönderiliyor (soğuk kernel/yükleme etkisini ayırmak için)...")
+        tiny_prompt = "Reply with the word ready."
+        try:
+            if self.use_ollama:
+                run_ollama_chat_stream(
+                    base_url=self.base_url,
+                    prompt=tiny_prompt,
+                    ctx_size=max(2048, min(ctx_hint, 4096)),
+                    max_tokens=8,
+                    model_name=self.model_name,
+                    timeout=min(float(self.args.timeout), 90.0),
+                    no_think=getattr(self.args, "no_think", False),
+                )
+            else:
+                run_chat_completion_stream(
+                    base_url=self.base_url,
+                    prompt=tiny_prompt,
+                    max_tokens=8,
+                    model_name=self.model_name,
+                    timeout=min(float(self.args.timeout), 90.0),
+                    api_key=self.args.api_key,
+                    send_cache_prompt_false=False,
+                )
+        except Exception:
+            pass
+
+    def run_step(self, ctx: int) -> tuple[BenchResult, bool]:
+        args = self.args
+        kv_lbl = args.kv_label if args.kv_label != "server" else ("ollama" if self.use_ollama else "server")
         target_prompt = max(64, int(ctx * args.fill_ratio))
         res = BenchResult(
             context=ctx,
-            kv_cache=args.kv_label if args.kv_label != "server" else ("ollama" if use_ollama else "server"),
+            kv_cache=kv_lbl,
             target_prompt_tokens=target_prompt,
-            base_vram_bytes=base_vram,
-            vram_total_bytes=gpu.vram_total if gpu else None,
+            base_vram_bytes=self.base_vram,
+            vram_total_bytes=self.gpu.vram_total if self.gpu else None,
         )
 
-        if stopped:
-            res.status = "SKIPPED"
-            res.note = "Önceki adımda eşik/hata"
-            results.append(res)
-            continue
+        _log(args, f"→ Test ediliyor: ctx={ctx} (hedef prompt ~{target_prompt} tok)...")
+        _emit_event(args, "step_start", ctx=ctx, kv_cache=kv_lbl, target_prompt_tokens=target_prompt)
+        prompt = self.calibrator.build_prompt(target_prompt)
 
-        print(f"→ Test ediliyor: ctx={ctx} (hedef prompt ~{target_prompt} tok)...", flush=True)
-        prompt = calibrator.build_prompt(target_prompt)
-
-        sampler = MemorySampler(gpu=gpu, interval=args.sample_interval)
+        sampler = MemorySampler(gpu=self.gpu, interval=args.sample_interval)
         sampler.start()
-        if use_ollama:
+        if self.use_ollama:
             metrics = run_ollama_chat_stream(
-                base_url=base_url,
+                base_url=self.base_url,
                 prompt=prompt,
                 ctx_size=ctx,
                 max_tokens=args.max_tokens,
-                model_name=model_name,
+                model_name=self.model_name,
                 timeout=args.timeout,
+                no_think=getattr(args, "no_think", False),
             )
         else:
             metrics = run_chat_completion_stream(
-                base_url=base_url,
+                base_url=self.base_url,
                 prompt=prompt,
                 max_tokens=args.max_tokens,
-                model_name=model_name,
+                model_name=self.model_name,
                 timeout=args.timeout,
                 api_key=args.api_key,
                 send_cache_prompt_false=False,
@@ -1733,27 +1802,32 @@ def run_external_mode(
         res.timing_source = metrics.timing_source
 
         if metrics.prompt_tokens:
-            calibrator.update_from_observation(prompt, metrics.prompt_tokens)
+            self.calibrator.update_from_observation(prompt, metrics.prompt_tokens)
 
-        if use_ollama and peak.end_vram is not None:
-            # Ollama her num_ctx değişiminde modeli yeniden ayırır; istek sonu kararlı VRAM'i baz olarak göster
+        if self.use_ollama and peak.end_vram is not None:
             res.base_vram_bytes = peak.end_vram
-        if peak.peak_vram is not None and gpu is not None:
+        if peak.peak_vram is not None and self.gpu is not None:
             res.peak_vram_bytes = peak.peak_vram
-            res.vram_peak_pct = (peak.peak_vram / gpu.vram_total) * 100.0
-        if base_gtt is not None and peak.peak_gtt is not None:
-            res.gtt_delta_bytes = peak.peak_gtt - base_gtt
-        if base_ram is not None and peak.peak_ram is not None:
-            res.ram_delta_bytes = peak.peak_ram - base_ram
+            res.vram_peak_pct = (peak.peak_vram / self.gpu.vram_total) * 100.0
+        if self.base_gtt is not None and peak.peak_gtt is not None:
+            res.gtt_delta_bytes = peak.peak_gtt - self.base_gtt
+        if self.base_ram is not None and peak.peak_ram is not None:
+            res.ram_delta_bytes = peak.peak_ram - self.base_ram
         res.peak_temp_c = peak.peak_temp_c
         res.peak_power_w = peak.peak_power_w
 
-        if use_ollama and not metrics.error_message:
-            for loaded in query_ollama_ps(base_url, timeout=2.5):
-                if loaded["name"] == model_name or model_name in loaded["name"]:
+        if self.use_ollama and not metrics.error_message:
+            for loaded in query_ollama_ps(self.base_url, timeout=2.5):
+                if loaded["name"] == self.model_name or self.model_name in loaded["name"]:
                     res.gpu_split_pct = loaded["gpu_pct"]
+                    if loaded.get("context_length") is not None:
+                        try:
+                            res.reported_context_length = int(loaded["context_length"])
+                        except (TypeError, ValueError):
+                            pass
                     break
 
+        stopped = False
         if metrics.error_message:
             if _looks_like_oom(metrics.error_message):
                 res.status = "OOM"
@@ -1764,23 +1838,32 @@ def run_external_mode(
             res.note = metrics.error_message
             stopped = True
         else:
-            if baseline_gen is None and res.gen_tps is not None and res.gen_tps > 0:
-                baseline_gen = res.gen_tps
+            if self.baseline_gen is None and res.gen_tps is not None and res.gen_tps > 0:
+                self.baseline_gen = res.gen_tps
             stopped = _evaluate_step_safety(
                 res=res,
                 vram_limit_pct=args.vram_limit,
                 gtt_spill_mb=args.gtt_spill_mb,
                 ram_spill_mb=args.ram_spill_mb,
                 gen_drop_pct=args.gen_drop_pct,
-                baseline_gen_tps=baseline_gen,
+                baseline_gen_tps=self.baseline_gen,
                 stop_on_spill=not args.no_stop_on_spill,
             )
-            # Ollama sessiz CPU/GPU katman bölünmesi tespiti
+            # 1) Ollama sessiz CPU/GPU katman bölünmesi tespiti
             if res.status == "OK" and res.gpu_split_pct is not None and res.gpu_split_pct < 98.0:
                 res.status = "CPU_SPLIT"
                 res.note = f"Ollama %{res.gpu_split_pct:.0f} GPU / %{100.0 - res.gpu_split_pct:.0f} CPU"
                 stopped = not args.no_stop_on_spill
-            # Sessiz bağlam kırpma (truncation) tespiti
+            # 2) Ollama sessiz bağlam tavanı (context clamping) tespiti
+            if (
+                res.status == "OK"
+                and res.reported_context_length is not None
+                and 0 < res.reported_context_length < ctx
+            ):
+                res.status = "CAPPED"
+                res.note = f"Sunucu bağlamı {res.reported_context_length} ile sınırladı (istenen: {ctx})"
+                stopped = True
+            # 3) Sessiz prompt kırpma (truncation) tespiti
             if (
                 res.status == "OK"
                 and target_prompt >= 1000
@@ -1791,14 +1874,50 @@ def run_external_mode(
                 res.note = f"Sunucu promptu kırptı ({res.actual_prompt_tokens} < {target_prompt})"
                 stopped = True
 
-        results.append(res)
+            _check_early_eos_note(res, args.max_tokens)
+
+        _emit_event(args, "step_done", result=asdict(res))
         mark = "✓" if res.status == "OK" else "✗"
-        print(
+        _log(
+            args,
             f"   {mark} {res.status} | Peak: {fmt_gb(res.peak_vram_bytes)} "
             f"({f'{res.vram_peak_pct:.1f}%' if res.vram_peak_pct is not None else '-'}) | "
-            f"Prefill: {fmt_tps(res.prefill_tps)} | Gen: {fmt_tps(res.gen_tps)}",
-            flush=True,
+            f"Prefill: {fmt_tps(res.prefill_tps)} | Gen: {fmt_tps(res.gen_tps)}"
+            + (f" | {res.note}" if res.note and res.status != "OK" else ""),
         )
+        return res, stopped
+
+
+def run_external_mode(
+    args: argparse.Namespace,
+    gpu: GpuDevice | None,
+    contexts: list[int],
+) -> list[BenchResult]:
+    runner = ExternalRunner(args, gpu)
+    if contexts:
+        runner.warmup(contexts[0])
+
+    results: list[BenchResult] = []
+    stopped = False
+    kv_lbl = args.kv_label if args.kv_label != "server" else ("ollama" if runner.use_ollama else "server")
+
+    for ctx in contexts:
+        if stopped:
+            res = BenchResult(
+                context=ctx,
+                kv_cache=kv_lbl,
+                target_prompt_tokens=max(64, int(ctx * args.fill_ratio)),
+                base_vram_bytes=runner.base_vram,
+                vram_total_bytes=gpu.vram_total if gpu else None,
+                status="SKIPPED",
+                note="Önceki adımda eşik/hata",
+            )
+            results.append(res)
+            _emit_event(args, "step_done", result=asdict(res))
+            continue
+
+        res, stopped = runner.run_step(ctx)
+        results.append(res)
 
     return results
 
@@ -2024,6 +2143,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=1024,
         help="--find-max hassasiyet adımı (varsayılan: 1024 token).",
     )
+    p.add_argument(
+        "--no-warmup",
+        action="store_true",
+        help="İlk ölçümden önce yapılan kısa warmup isteğini atla.",
+    )
+    p.add_argument(
+        "--no-think",
+        action="store_true",
+        help="Ollama thinking modellerinde (ör. qwen3) think:false gönder.",
+    )
+    p.add_argument(
+        "--jsonl-events",
+        action="store_true",
+        help="HUD ve otomasyon araçları için stdout'a makine-okunur JSONL olay akışı bas.",
+    )
     return p
 
 
@@ -2157,11 +2291,17 @@ def run_summary_reports(directory: str) -> int:
 
 
 def run_find_max_external(args: argparse.Namespace, gpu: GpuDevice | None) -> list[BenchResult]:
-    """İkili arama (binary search) ile taşmadan/kırpılmadan sığan maksimum context'i bulur."""
+    """
+    İkili arama (binary search) ile taşmadan/kırpılmadan/kilitlenmeden sığan
+    maksimum context'i tek bir ExternalRunner oturumu üzerinde bulur.
+    """
     step = max(256, int(args.ctx_step))
     lo = max(512, (args.min_ctx // step) * step)
     hi = max(lo, (args.max_ctx // step) * step)
-    print(f"[--find-max] İkili arama başlatılıyor: {lo} .. {hi} (adım: {step} token)", flush=True)
+    _log(args, f"[--find-max] İkili arama başlatılıyor: {lo} .. {hi} (adım: {step} token)")
+
+    runner = ExternalRunner(args, gpu)
+    runner.warmup(lo)
 
     tested: dict[int, BenchResult] = {}
     best_ok: int | None = None
@@ -2169,8 +2309,7 @@ def run_find_max_external(args: argparse.Namespace, gpu: GpuDevice | None) -> li
     def probe(ctx_val: int) -> BenchResult:
         if ctx_val in tested:
             return tested[ctx_val]
-        sub_res = run_external_mode(args, gpu, [ctx_val])
-        r = sub_res[0]
+        r, _stopped = runner.run_step(ctx_val)
         tested[ctx_val] = r
         return r
 
@@ -2201,7 +2340,7 @@ def run_find_max_external(args: argparse.Namespace, gpu: GpuDevice | None) -> li
         else:
             cur_hi = mid
 
-    print(f"[--find-max] Bulunan maksimum güvenli context: {best_ok} (±{step} tok)", flush=True)
+    _log(args, f"[--find-max] Bulunan maksimum güvenli context: {best_ok} (±{step} tok)")
     return [tested[k] for k in sorted(tested.keys())]
 
 
@@ -2368,7 +2507,8 @@ def main() -> int:
         return 2
 
     ram = read_ram_snapshot()
-    print_hardware_banner(gpus, gpu, ram, args.vram_limit)
+    if not args.jsonl_events:
+        print_hardware_banner(gpus, gpu, ram, args.vram_limit)
 
     if args.probe:
         if gpus:
@@ -2419,31 +2559,32 @@ def main() -> int:
 
     sweet_spot, max_safe = pick_recommendations(results)
     use_gtt_col = bool(gpu and gpu.vendor == "amd")
-    print_table(results, use_gtt_col=use_gtt_col, sweet_spot=sweet_spot)
+    if not args.jsonl_events:
+        print_table(results, use_gtt_col=use_gtt_col, sweet_spot=sweet_spot)
 
-    # Özet ve eyleme dönüştürülebilir öneri
-    if sweet_spot is not None:
-        print(
-            f"★ Sweet Spot         : ctx={sweet_spot.context}, kv={sweet_spot.kv_cache} "
-            f"(Peak {fmt_gb(sweet_spot.peak_vram_bytes)}, Prefill {fmt_tps(sweet_spot.prefill_tps)}, Gen {fmt_tps(sweet_spot.gen_tps)})"
-        )
-    if max_safe is not None and max_safe is not sweet_spot:
-        print(
-            f"◆ Maks Güvenli Bağlam: ctx={max_safe.context}, kv={max_safe.kv_cache} "
-            f"(Peak {fmt_gb(max_safe.peak_vram_bytes)}, Gen {fmt_tps(max_safe.gen_tps)})"
-        )
-    if sweet_spot is None:
-        print("[UYARI] Güvenlik eşiği altında tamamlanan başarılı test bulunamadı.")
+        # Özet ve eyleme dönüştürülebilir öneri
+        if sweet_spot is not None:
+            print(
+                f"★ Sweet Spot         : ctx={sweet_spot.context}, kv={sweet_spot.kv_cache} "
+                f"(Peak {fmt_gb(sweet_spot.peak_vram_bytes)}, Prefill {fmt_tps(sweet_spot.prefill_tps)}, Gen {fmt_tps(sweet_spot.gen_tps)})"
+            )
+        if max_safe is not None and max_safe is not sweet_spot:
+            print(
+                f"◆ Maks Güvenli Bağlam: ctx={max_safe.context}, kv={max_safe.kv_cache} "
+                f"(Peak {fmt_gb(max_safe.peak_vram_bytes)}, Gen {fmt_tps(max_safe.gen_tps)})"
+            )
+        if sweet_spot is None:
+            print("[UYARI] Güvenlik eşiği altında tamamlanan başarılı test bulunamadı.")
 
-    if args.model and sweet_spot is not None and sweet_spot.kv_k and sweet_spot.kv_v:
-        fa_part = f" -fa {args.flash_attn}" if args.flash_attn != "none" else ""
-        extra_part = f" {args.extra_args}" if args.extra_args else ""
-        print("\nÖnerilen llama-server komutu:")
-        print(
-            f"  {args.llama_server} -m {shlex.quote(args.model)} "
-            f"-c {sweet_spot.context} -np 1 -ngl {args.gpu_layers} "
-            f"-ctk {sweet_spot.kv_k} -ctv {sweet_spot.kv_v}{fa_part}{extra_part}"
-        )
+        if args.model and sweet_spot is not None and sweet_spot.kv_k and sweet_spot.kv_v:
+            fa_part = f" -fa {args.flash_attn}" if args.flash_attn != "none" else ""
+            extra_part = f" {args.extra_args}" if args.extra_args else ""
+            print("\nÖnerilen llama-server komutu:")
+            print(
+                f"  {args.llama_server} -m {shlex.quote(args.model)} "
+                f"-c {sweet_spot.context} -np 1 -ngl {args.gpu_layers} "
+                f"-ctk {sweet_spot.kv_k} -ctv {sweet_spot.kv_v}{fa_part}{extra_part}"
+            )
 
     payload = {
         "vramfit_version": VRAMFIT_VERSION,
@@ -2476,16 +2617,25 @@ def main() -> int:
     if args.json_out:
         out_path = Path(args.json_out)
         out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(f"\n[BİLGİ] JSON raporu kaydedildi: {out_path}")
+        _log(args, f"\n[BİLGİ] JSON raporu kaydedildi: {out_path}")
+
+    _emit_event(
+        args,
+        "summary",
+        sweet_spot=payload["sweet_spot"],
+        max_safe=payload["max_safe"],
+        report_path=str(args.json_out) if args.json_out else None,
+    )
 
     if args.markdown_out:
         md_text = format_markdown_report(payload)
         if args.markdown_out == "-":
-            print("\n" + md_text)
+            if not args.jsonl_events:
+                print("\n" + md_text)
         else:
             md_path = Path(args.markdown_out)
             md_path.write_text(md_text + "\n", encoding="utf-8")
-            print(f"[BİLGİ] Markdown raporu kaydedildi: {md_path}")
+            _log(args, f"[BİLGİ] Markdown raporu kaydedildi: {md_path}")
 
     return 0
 

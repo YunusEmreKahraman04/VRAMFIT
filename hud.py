@@ -242,7 +242,11 @@ def short_gpu_name(name: str) -> str:
 
 def list_json_reports() -> list[Path]:
     found: list[Path] = []
-    for p in sorted(BASE_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+    candidates = list(BASE_DIR.glob("*.json"))
+    examples_dir = BASE_DIR / "examples"
+    if examples_dir.is_dir():
+        candidates.extend(examples_dir.glob("*.json"))
+    for p in sorted(candidates, key=lambda x: x.stat().st_mtime, reverse=True):
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
             if "results" in d:
@@ -813,6 +817,7 @@ class VramfitHudWindow(Gtk.Window):
             self.endpoint_url,
             "--model-name",
             model,
+            "--jsonl-events",
             "--json",
             str(out_path),
         ]
@@ -836,34 +841,47 @@ class VramfitHudWindow(Gtk.Window):
         self.lbl_table.set_text(f"Test başladı: {model} ({preset})\n...")
 
         self.running_proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1
         )
         threading.Thread(target=self._watch_bench, args=(self.running_proc, out_path), daemon=True).start()
 
     def _watch_bench(self, proc: subprocess.Popen[str], out_path: Path) -> None:
+        """bench.py --jsonl-events akışını regex olmadan doğrudan JSON olarak okur."""
         assert proc.stdout is not None
         live_lines = ["CTX    PEAK    PREFILL   GEN     DURUM"]
-        step_ctx = 0
         for raw in proc.stdout:
-            line = raw.rstrip()
-            m_s = re.search(r"Test ediliyor:\s*ctx=(\d+)", line)
-            if m_s:
-                step_ctx = int(m_s.group(1))
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+
+            etype = ev.get("event")
+            if etype == "step_start":
+                ctx = ev.get("ctx")
                 with self.lock:
-                    self.current_step = f"ctx={step_ctx}"
-            m_d = re.search(
-                r"[✓✗]\s+(\w+)\s*\|\s*Peak:\s*([0-9.]+)\s*GB.*\|\s*Prefill:\s*([0-9.]+|-)(?:\s*t/s)?\s*\|\s*Gen:\s*([0-9.]+|-)",
-                line,
-            )
-            if m_d and step_ctx:
-                st, pk, pf, gn = m_d.group(1), m_d.group(2), m_d.group(3), m_d.group(4)
+                    self.current_step = f"ctx={ctx}"
+            elif etype == "step_done" and isinstance(ev.get("result"), dict):
+                r = ev["result"]
+                ctx = int(r.get("context") or 0)
+                st = str(r.get("status") or "-")
+                pk_b = r.get("peak_vram_bytes")
+                pf = r.get("prefill_tps")
+                gn = r.get("gen_tps")
                 with self.lock:
                     self.latest_metric = {
-                        "prefill": f"{pf} t/s" if pf != "-" else "-",
-                        "gen": f"{gn} t/s" if gn != "-" else "-",
-                        "peak": f"{pk} GB",
+                        "prefill": bench.fmt_tps(pf),
+                        "gen": bench.fmt_tps(gn),
+                        "peak": bench.fmt_gb(pk_b),
                     }
-                live_lines.append(f"{step_ctx:<6d} {float(pk):4.1f}G  {pf:>7s}  {gn:>5s}  {st}")
+                pk_s = f"{(pk_b / GIB):.1f}G".rjust(5) if pk_b else "    -"
+                pf_s = f"{pf:.0f}".rjust(7) if pf else "      -"
+                gn_s = f"{gn:.1f}".rjust(5) if gn else "    -"
+                live_lines.append(f"{ctx:<6d} {pk_s}  {pf_s}  {gn_s}  {st}")
                 text_copy = "\n".join(live_lines)
                 GLib.idle_add(self.lbl_table.set_text, text_copy)
 

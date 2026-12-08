@@ -1,6 +1,9 @@
 {
+  "vramfit_version": "0.2.0",
+  "os": "Linux 7.0.0-43-generic",
   "timestamp": "2026-12-08T19:40:47+0300",
   "mode": "external",
+  "model": "qwen3:14b",
   "gpu": {
     "id": "amd:card1",
     "vendor": "amd",
