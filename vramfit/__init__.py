@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 REPO_URL = "https://github.com/YunusEmreKahraman04/VRAMFIT"
 
 MIB = 1024 * 1024

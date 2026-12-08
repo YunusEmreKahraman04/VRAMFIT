@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import platform
 import re
 import shutil
@@ -10,8 +11,20 @@ import subprocess
 import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from . import DEFAULT_SAMPLE_INTERVAL_SEC, GIB, MIB
+
+logger = logging.getLogger(__name__)
+
+
+def subprocess_no_window_kwargs() -> dict[str, Any]:
+    """Return Windows CREATE_NO_WINDOW creationflags so GUI apps never flash cmd.exe."""
+    if platform.system() == "Windows":
+        flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if flag:
+            return {"creationflags": flag}
+    return {}
 
 
 @dataclass
@@ -36,7 +49,7 @@ class GpuDevice:
 
     def read(self) -> GpuSnapshot | None:
         if self.vendor == "amd" and self.sysfs_path is not None:
-            return _read_amd_sysfs(self.sysfs_path)
+            return read_amd_sysfs_dir(self.sysfs_path)
         if self.vendor == "nvidia" and self.nvidia_index is not None:
             return _read_nvidia_smi_index(self.nvidia_index)
         if self.vendor == "apple":
@@ -87,7 +100,8 @@ def read_ram_snapshot() -> RamSnapshot | None:
                 avail = info.get("MemFree", 0) + info.get("Buffers", 0) + info.get("Cached", 0)
             if total > 0:
                 return RamSnapshot(total=total, used=max(0, total - avail), available=avail)
-        except OSError:
+        except OSError as exc:
+            logger.debug("Failed reading /proc/meminfo: %s", exc)
             return None
 
     if system == "Windows":
@@ -111,7 +125,8 @@ def read_ram_snapshot() -> RamSnapshot | None:
                 total = int(stat.ullTotalPhys)
                 avail = int(stat.ullAvailPhys)
                 return RamSnapshot(total=total, used=max(0, total - avail), available=avail)
-        except Exception:
+        except (OSError, AttributeError) as exc:
+            logger.debug("Failed reading Windows memory status: %s", exc)
             return None
 
     if system == "Darwin":
@@ -136,7 +151,8 @@ def read_ram_snapshot() -> RamSnapshot | None:
             )
             avail = min(total, free_p * page_size)
             return RamSnapshot(total=total, used=max(0, total - avail), available=avail)
-        except Exception:
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            logger.debug("Failed reading macOS memory stats: %s", exc)
             return None
 
     return None
@@ -170,12 +186,13 @@ def _read_amd_hwmon_metrics(device_dir: Path) -> tuple[float | None, float | Non
                 power_w = round(p_raw / 1_000_000.0, 1)
             if temp_c is not None or power_w is not None:
                 break
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.debug("Failed reading AMD hwmon under %s: %s", hwmon_root, exc)
     return temp_c, power_w
 
 
-def _read_amd_sysfs(device_dir: Path) -> GpuSnapshot | None:
+def read_amd_sysfs_dir(device_dir: Path) -> GpuSnapshot | None:
+    """Read AMD VRAM, GTT, utilization, temperature, and power from a DRM sysfs device dir."""
     total = _read_int_file(device_dir / "mem_info_vram_total")
     used = _read_int_file(device_dir / "mem_info_vram_used")
     if total is None or used is None or total <= 0:
@@ -214,8 +231,8 @@ def _resolve_amd_name(card_name: str, device_dir: Path) -> str:
                 desc = re.sub(r"\s*\(rev [^)]+\)\s*$", "", desc)
                 desc = desc.replace("Advanced Micro Devices, Inc. [AMD/ATI] ", "AMD ")
                 return desc.strip()
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("lspci failed for slot %s: %s", slot, exc)
     return f"AMD GPU ({card_name})"
 
 
@@ -231,7 +248,7 @@ def _discover_amd_gpus() -> list[GpuDevice]:
     )
     for card in cards:
         dev = card / "device"
-        snap = _read_amd_sysfs(dev)
+        snap = read_amd_sysfs_dir(dev)
         if snap is None:
             continue
         gpus.append(
@@ -256,6 +273,24 @@ def _parse_optional_float(val: str) -> float | None:
         return None
 
 
+def parse_nvidia_smi_csv_line(line: str) -> GpuSnapshot | None:
+    """Parse a single CSV line from `nvidia-smi --query-gpu=memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw`."""
+    parts = [p.strip() for p in line.strip().split(",")]
+    if len(parts) < 2:
+        return None
+    total_mib = _parse_optional_float(parts[0])
+    used_mib = _parse_optional_float(parts[1])
+    if total_mib is None or used_mib is None or total_mib <= 0:
+        return None
+    return GpuSnapshot(
+        vram_total=int(total_mib * MIB),
+        vram_used=int(used_mib * MIB),
+        gpu_util_pct=_parse_optional_float(parts[2]) if len(parts) > 2 else None,
+        temp_c=_parse_optional_float(parts[3]) if len(parts) > 3 else None,
+        power_w=_parse_optional_float(parts[4]) if len(parts) > 4 else None,
+    )
+
+
 def _discover_nvidia_gpus() -> list[GpuDevice]:
     gpus: list[GpuDevice] = []
     if not shutil.which("nvidia-smi"):
@@ -267,6 +302,7 @@ def _discover_nvidia_gpus() -> list[GpuDevice]:
             text=True,
             timeout=5,
             check=False,
+            **subprocess_no_window_kwargs(),
         )
         if proc.returncode != 0:
             return gpus
@@ -275,16 +311,20 @@ def _discover_nvidia_gpus() -> list[GpuDevice]:
             if len(parts) < 4:
                 continue
             idx = int(parts[0])
+            total_mib = _parse_optional_float(parts[2])
+            if total_mib is None or total_mib <= 0:
+                continue
             gpus.append(
                 GpuDevice(
                     id=f"nvidia:{idx}",
                     vendor="nvidia",
                     name=parts[1],
-                    vram_total=int(float(parts[2]) * MIB),
+                    vram_total=int(total_mib * MIB),
                     nvidia_index=idx,
                 )
             )
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.debug("nvidia-smi discovery failed: %s", exc)
         return gpus
     return gpus
 
@@ -303,18 +343,13 @@ def _read_nvidia_smi_index(index: int) -> GpuSnapshot | None:
             text=True,
             timeout=5,
             check=False,
+            **subprocess_no_window_kwargs(),
         )
-        if proc.returncode != 0:
+        if proc.returncode != 0 or not proc.stdout.strip():
             return None
-        parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
-        return GpuSnapshot(
-            vram_total=int(float(parts[0]) * MIB),
-            vram_used=int(float(parts[1]) * MIB),
-            gpu_util_pct=_parse_optional_float(parts[2]) if len(parts) > 2 else None,
-            temp_c=_parse_optional_float(parts[3]) if len(parts) > 3 else None,
-            power_w=_parse_optional_float(parts[4]) if len(parts) > 4 else None,
-        )
-    except Exception:
+        return parse_nvidia_smi_csv_line(proc.stdout.strip().splitlines()[0])
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.debug("nvidia-smi read failed for index %d: %s", index, exc)
         return None
 
 
@@ -331,8 +366,8 @@ def _discover_apple_gpus() -> list[GpuDevice]:
         ).stdout.strip()
         if out:
             brand = f"{out} (Unified Memory)"
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("sysctl cpu brand lookup failed: %s", exc)
     return [GpuDevice(id="apple:0", vendor="apple", name=brand, vram_total=ram.total)]
 
 
@@ -382,7 +417,7 @@ class MemorySampler:
 
     def __init__(self, gpu: GpuDevice | None, interval: float = DEFAULT_SAMPLE_INTERVAL_SEC) -> None:
         self.gpu = gpu
-        self.interval = max(interval, 0.12) if (gpu and gpu.vendor == "nvidia") else interval
+        self.interval = max(interval, 0.15) if (gpu and gpu.vendor == "nvidia") else interval
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._peak = MemoryPeak()

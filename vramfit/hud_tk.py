@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import collections
+import http.client
 import json
-import signal
+import logging
 import subprocess
 import threading
 import time
@@ -13,17 +14,21 @@ from typing import Any
 
 from . import GIB
 from .backends import http_json_get, query_ollama_ps, unload_ollama_model
-from .hardware import discover_gpus, read_ram_snapshot, select_gpu
+from .hardware import GpuSnapshot, RamSnapshot, discover_gpus, read_ram_snapshot, select_gpu, subprocess_no_window_kwargs
 from .hud_common import (
     build_bench_cmd,
+    clamp_position,
     format_mini_table,
     list_json_reports,
     load_hud_config,
     render_sparkline,
     save_hud_config,
     short_gpu_name,
+    stop_subprocess_safely,
 )
 from .reports import fmt_gb, fmt_tps, format_markdown_report
+
+logger = logging.getLogger(__name__)
 
 
 def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
@@ -62,6 +67,8 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
             self.active_report: dict[str, Any] | None = None
             self.report_paths: list[Path] = []
             self.loaded_models: list[dict[str, Any]] = []
+            self._cached_gpu_snap: GpuSnapshot | None = self.gpu.read() if self.gpu else None
+            self._cached_ram_snap: RamSnapshot | None = read_ram_snapshot()
             self.spark_pts: collections.deque[float] = collections.deque([0.0] * 36, maxlen=36)
             self._alive = True
             self.lock = threading.Lock()
@@ -74,8 +81,8 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
             self.root.attributes("-topmost", self.pinned)
             try:
                 self.root.attributes("-alpha", self.alphas[self.alpha_mode])
-            except Exception:
-                pass
+            except tk.TclError as exc:
+                logger.debug("Window alpha not supported: %s", exc)
             self.root.configure(bg=BORDER_OUT)
 
             self._build_ui()
@@ -84,11 +91,22 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
 
             self.root.update_idletasks()
             if self.saved_pos is not None:
-                self.root.geometry(f"+{self.saved_pos[0]}+{self.saved_pos[1]}")
+                cx, cy = clamp_position(
+                    self.saved_pos[0],
+                    self.saved_pos[1],
+                    max(self.root.winfo_width(), 330),
+                    max(self.root.winfo_height(), 220),
+                    0,
+                    0,
+                    self.root.winfo_screenwidth(),
+                    self.root.winfo_screenheight(),
+                )
+                self.root.geometry(f"+{cx}+{cy}")
             else:
                 self._snap_corner("right")
 
             self._tick()
+            threading.Thread(target=self._telemetry_loop, daemon=True).start()
             threading.Thread(target=self._ollama_ps_loop, daemon=True).start()
 
         def _build_ui(self) -> None:
@@ -262,8 +280,8 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
             self.alpha_mode = (self.alpha_mode + 1) % 3
             try:
                 self.root.attributes("-alpha", self.alphas[self.alpha_mode])
-            except Exception:
-                pass
+            except tk.TclError as exc:
+                logger.debug("Window alpha update failed: %s", exc)
             self._persist()
 
         def _toggle_pin(self) -> None:
@@ -291,6 +309,17 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
                     "expanded": self.expanded,
                 }
             )
+
+        def _telemetry_loop(self) -> None:
+            """Poll GPU & RAM off the main Tk thread so nvidia-smi never freezes dragging."""
+            interval = 1.0 if (self.gpu and self.gpu.vendor == "nvidia") else 0.6
+            while self._alive:
+                g_snap = self.gpu.read() if self.gpu else None
+                r_snap = read_ram_snapshot()
+                with self.lock:
+                    self._cached_gpu_snap = g_snap
+                    self._cached_ram_snap = r_snap
+                time.sleep(interval)
 
         def _ollama_ps_loop(self) -> None:
             while self._alive:
@@ -346,8 +375,8 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
                     st, data = http_json_get(f"{self.endpoint_url}/v1/models", timeout=3.0)
                     if st == 200 and isinstance(data, dict):
                         models = [str(x["id"]) for x in (data.get("data") or []) if isinstance(x, dict) and x.get("id")]
-                except Exception:
-                    pass
+                except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
+                    logger.debug("Tk HUD model refresh failed: %s", exc)
                 self.root.after(0, self._set_models, models or ["qwen3:14b"])
 
             threading.Thread(target=worker, daemon=True).start()
@@ -376,7 +405,8 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
         def _apply_report(self, path: Path) -> None:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                logger.debug("Failed loading report %s: %s", path, exc)
                 return
             self.active_report = data
             sw = data.get("sweet_spot")
@@ -404,7 +434,12 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
             self.btn_stop.pack(side="left", padx=(0, 4), before=self.cmb_report)
             self.lbl_table.configure(text=f"Running: {self.model_var.get()} ({self.preset_var.get()})\n...")
             self.running_proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                **subprocess_no_window_kwargs(),
             )
             threading.Thread(target=self._watch_bench, args=(self.running_proc, out_path), daemon=True).start()
 
@@ -431,7 +466,8 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
                             "gen": fmt_tps(r.get("gen_tps")),
                             "peak": fmt_gb(r.get("peak_vram_bytes")),
                         }
-                    self.root.after(0, self.lbl_table.configure, {"text": format_mini_table(live_rows)})
+                    table_txt = format_mini_table(live_rows)
+                    self.root.after(0, lambda t=table_txt: self.lbl_table.configure(text=t))
             rc = proc.wait()
             self.root.after(0, self._on_finished, rc, out_path)
 
@@ -445,17 +481,17 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
                 self._load_reports_and_latest(select_name=out_path.name)
 
         def _on_stop(self) -> None:
-            if self.running_proc is not None and self.running_proc.poll() is None:
-                try:
-                    self.running_proc.send_signal(signal.SIGINT)
-                except Exception:
-                    self.running_proc.terminate()
+            stop_subprocess_safely(self.running_proc)
 
         def _tick(self) -> None:
             if not self._alive:
                 return
-            gpu_snap = self.gpu.read() if self.gpu else None
-            ram_snap = read_ram_snapshot()
+            with self.lock:
+                gpu_snap = self._cached_gpu_snap
+                ram_snap = self._cached_ram_snap
+                st = self.run_state
+                step = self.current_step
+                lm = dict(self.latest_metric)
 
             if gpu_snap is not None and gpu_snap.vram_total > 0:
                 pct = (gpu_snap.vram_used / gpu_snap.vram_total) * 100.0
@@ -486,8 +522,6 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
             if parts:
                 self.lbl_mem2.configure(text="  |  ".join(parts))
 
-            with self.lock:
-                st, step, lm = self.run_state, self.current_step, dict(self.latest_metric)
             if st == "running":
                 self.lbl_status.configure(text="● RUN", fg=WARN)
                 self.lbl_step.configure(text=step)

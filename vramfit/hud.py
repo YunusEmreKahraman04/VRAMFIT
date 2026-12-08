@@ -15,7 +15,7 @@ def _has_gtk3() -> bool:
 
         gi.require_version("Gtk", "3.0")
         return True
-    except Exception:
+    except (ImportError, ValueError):
         return False
 
 
@@ -24,7 +24,7 @@ def _has_tk() -> bool:
         import tkinter  # noqa: F401
 
         return True
-    except Exception:
+    except ImportError:
         return False
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import http.client
 import json
+import logging
 import re
 import socket
 import subprocess
@@ -16,7 +17,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import MIB
-from .hardware import GpuDevice
+from .hardware import GpuDevice, subprocess_no_window_kwargs
+
+logger = logging.getLogger(__name__)
 
 _CORPUS_PARAGRAPHS = [
     (
@@ -164,7 +167,8 @@ class TokenCalibrator:
                 self._tokenize_supported = True
                 return len(body["tokens"])
             self._tokenize_supported = False
-        except Exception:
+        except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
+            logger.debug("/tokenize probe failed: %s", exc)
             self._tokenize_supported = False
         return None
 
@@ -205,8 +209,8 @@ def detect_endpoint_model_name(base_url: str, timeout: float = 10.0) -> str | No
                 first = models[0]
                 if isinstance(first, dict) and first.get("id"):
                     return str(first["id"])
-    except Exception:
-        pass
+    except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
+        logger.debug("Model discovery failed at %s: %s", base_url, exc)
     return None
 
 
@@ -377,7 +381,8 @@ def is_ollama_endpoint(base_url: str, timeout: float = 5.0) -> bool:
     try:
         status, data = http_json_get(f"{base_url.rstrip('/')}/api/version", timeout=timeout)
         return status == 200 and isinstance(data, dict) and "version" in data
-    except Exception:
+    except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
+        logger.debug("Ollama version probe failed at %s: %s", base_url, exc)
         return False
 
 
@@ -404,8 +409,8 @@ def query_ollama_ps(base_url: str, timeout: float = 3.0) -> list[dict[str, Any]]
                     "quant": str(details.get("quantization_level") or ""),
                 }
             )
-    except Exception:
-        pass
+    except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
+        logger.debug("Ollama /api/ps failed at %s: %s", base_url, exc)
     return out
 
 
@@ -417,7 +422,8 @@ def unload_ollama_model(base_url: str, model_name: str, timeout: float = 10.0) -
             timeout=timeout,
         )
         return status == 200
-    except Exception:
+    except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
+        logger.debug("Ollama unload failed for %s: %s", model_name, exc)
         return False
 
 
@@ -524,14 +530,21 @@ def run_ollama_chat_stream(
 
 def detect_flash_attn_style(llama_bin: str) -> str:
     try:
-        proc = subprocess.run([llama_bin, "--help"], capture_output=True, text=True, timeout=5, check=False)
+        proc = subprocess.run(
+            [llama_bin, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            **subprocess_no_window_kwargs(),
+        )
         help_text = proc.stdout + "\n" + proc.stderr
         if re.search(r"--flash-attn[^\n]*on\|off", help_text, re.IGNORECASE):
             return "valued"
         if "--flash-attn" in help_text:
             return "flag"
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("llama-server --help probe failed: %s", exc)
     return "valued"
 
 
@@ -608,7 +621,12 @@ class LlamaServerManager:
     def start_and_wait(self, startup_timeout: float) -> tuple[bool, str]:
         try:
             self.proc = subprocess.Popen(
-                self.build_command(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+                self.build_command(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                **subprocess_no_window_kwargs(),
             )
         except OSError as exc:
             return False, f"failed to launch llama-server: {exc}"
@@ -632,7 +650,7 @@ class LlamaServerManager:
                         continue
                     time.sleep(0.35)
                     return True, "ok"
-            except Exception:
+            except (OSError, http.client.HTTPException, TimeoutError, ValueError):
                 pass
             time.sleep(0.4)
 
@@ -649,8 +667,8 @@ class LlamaServerManager:
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
                     self.proc.wait(timeout=4.0)
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.debug("Error stopping llama-server process: %s", exc)
         finally:
             self.proc = None
 

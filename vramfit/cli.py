@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import platform
 import shlex
 import sys
@@ -115,7 +116,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ctx-step", type=int, default=1024, help="Granularity step for --find-max (default: 1024).")
     p.add_argument("--no-warmup", action="store_true", help="Skip the short pre-benchmark warmup request.")
     p.add_argument("--no-think", action="store_true", help="Send think:false for Ollama reasoning models (e.g. qwen3).")
+    p.add_argument("--runs", type=int, default=1, help="Timed runs per step for median throughput (1-10, default: 1).")
     p.add_argument("--jsonl-events", action="store_true", help="Emit machine-readable JSONL progress events on stdout.")
+    p.add_argument("--debug", action="store_true", help="Enable structured debug logging to stderr.")
     p.add_argument("--version", action="version", version=f"vramfit {__version__}")
     return p
 
@@ -161,6 +164,17 @@ def print_hardware_banner(
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.debug:
+        logging.basicConfig(
+            level=logging.DEBUG,
+            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+            stream=sys.stderr,
+        )
+
+    if not (1 <= args.runs <= 10):
+        print("[ERROR] --runs must be between 1 and 10.", file=sys.stderr)
+        return 2
 
     if args.compare:
         return run_compare_reports(args.compare[0], args.compare[1])

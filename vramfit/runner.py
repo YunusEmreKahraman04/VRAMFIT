@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
+import logging
 import shlex
 import shutil
 import signal
+import statistics
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -27,6 +30,8 @@ from .backends import (
 from .hardware import GpuDevice, MemorySampler, read_ram_snapshot
 from .reports import fmt_gb, fmt_tps
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass
 class BenchResult:
@@ -35,8 +40,10 @@ class BenchResult:
     target_prompt_tokens: int
     actual_prompt_tokens: int | None = None
     generated_tokens: int | None = None
+    idle_vram_bytes: int | None = None
     base_vram_bytes: int | None = None
     peak_vram_bytes: int | None = None
+    vram_delta_bytes: int | None = None
     vram_total_bytes: int | None = None
     vram_peak_pct: float | None = None
     gtt_delta_bytes: int | None = None
@@ -49,11 +56,54 @@ class BenchResult:
     peak_power_w: float | None = None
     gpu_split_pct: float | None = None
     reported_context_length: int | None = None
+    runs: int = 1
     timing_source: str = ""
     status: str = "OK"  # OK | SPILL | CPU_SPLIT | CAPPED | TRUNCATED | LIMIT | OOM | TIMEOUT | ERROR | SKIPPED
     note: str = ""
     kv_k: str | None = None
     kv_v: str | None = None
+
+
+def aggregate_step_runs(samples: list[BenchResult]) -> BenchResult:
+    """Aggregate repeated runs for a single step using median throughput and worst-case memory/thermal peaks."""
+    if len(samples) == 1:
+        return samples[0]
+    for s in samples:
+        if s.status != "OK":
+            s.runs = len(samples)
+            return s
+
+    base = samples[-1]
+    pre_vals = [s.prefill_tps for s in samples if s.prefill_tps is not None]
+    gen_vals = [s.gen_tps for s in samples if s.gen_tps is not None]
+    ttft_vals = [s.ttft_sec for s in samples if s.ttft_sec is not None]
+    tot_vals = [s.total_sec for s in samples if s.total_sec is not None]
+    peak_vrams = [s.peak_vram_bytes for s in samples if s.peak_vram_bytes is not None]
+    gtt_deltas = [s.gtt_delta_bytes for s in samples if s.gtt_delta_bytes is not None]
+    ram_deltas = [s.ram_delta_bytes for s in samples if s.ram_delta_bytes is not None]
+    temps = [s.peak_temp_c for s in samples if s.peak_temp_c is not None]
+    powers = [s.peak_power_w for s in samples if s.peak_power_w is not None]
+
+    base.prefill_tps = statistics.median(pre_vals) if pre_vals else base.prefill_tps
+    base.gen_tps = statistics.median(gen_vals) if gen_vals else base.gen_tps
+    base.ttft_sec = statistics.median(ttft_vals) if ttft_vals else base.ttft_sec
+    base.total_sec = statistics.median(tot_vals) if tot_vals else base.total_sec
+    if peak_vrams:
+        base.peak_vram_bytes = max(peak_vrams)
+        if base.vram_total_bytes:
+            base.vram_peak_pct = (base.peak_vram_bytes / base.vram_total_bytes) * 100.0
+        if base.idle_vram_bytes is not None:
+            base.vram_delta_bytes = base.peak_vram_bytes - base.idle_vram_bytes
+    if gtt_deltas:
+        base.gtt_delta_bytes = max(gtt_deltas)
+    if ram_deltas:
+        base.ram_delta_bytes = max(ram_deltas)
+    if temps:
+        base.peak_temp_c = max(temps)
+    if powers:
+        base.peak_power_w = max(powers)
+    base.runs = len(samples)
+    return base
 
 
 def log_msg(args: argparse.Namespace, msg: str) -> None:
@@ -236,47 +286,79 @@ def run_managed_mode(
 
                     calibrator = TokenCalibrator(server.base_url)
                     calibrator.calibrate_if_possible()
-                    prompt = calibrator.build_prompt(target_prompt)
 
-                    sampler = MemorySampler(gpu=gpu, interval=args.sample_interval)
-                    sampler.start()
-                    metrics = run_chat_completion_stream(
-                        base_url=server.base_url,
-                        prompt=prompt,
-                        max_tokens=args.max_tokens,
-                        model_name=Path(model_path).name,
-                        timeout=args.timeout,
-                        send_cache_prompt_false=True,
-                    )
-                    peak = sampler.stop()
+                    if not getattr(args, "no_warmup", False):
+                        run_chat_completion_stream(
+                            base_url=server.base_url,
+                            prompt="Reply with the word ready.",
+                            max_tokens=8,
+                            model_name=Path(model_path).name,
+                            timeout=min(float(args.timeout), 60.0),
+                            send_cache_prompt_false=True,
+                        )
 
-                    res.actual_prompt_tokens = metrics.prompt_tokens
-                    res.generated_tokens = metrics.completion_tokens
-                    res.prefill_tps = metrics.prefill_tps
-                    res.gen_tps = metrics.gen_tps
-                    res.ttft_sec = metrics.ttft_sec
-                    res.total_sec = metrics.total_sec
-                    res.timing_source = metrics.timing_source
+                    n_runs = max(1, int(getattr(args, "runs", 1)))
+                    run_samples: list[BenchResult] = []
+                    for _run_idx in range(n_runs):
+                        step_r = BenchResult(
+                            context=ctx,
+                            kv_cache=kv_label,
+                            target_prompt_tokens=target_prompt,
+                            idle_vram_bytes=idle_vram,
+                            base_vram_bytes=res.base_vram_bytes,
+                            vram_total_bytes=gpu.vram_total if gpu else None,
+                            kv_k=kv_k,
+                            kv_v=kv_v,
+                        )
+                        prompt = calibrator.build_prompt(target_prompt)
+                        sampler = MemorySampler(gpu=gpu, interval=args.sample_interval)
+                        sampler.start()
+                        metrics = run_chat_completion_stream(
+                            base_url=server.base_url,
+                            prompt=prompt,
+                            max_tokens=args.max_tokens,
+                            model_name=Path(model_path).name,
+                            timeout=args.timeout,
+                            send_cache_prompt_false=True,
+                        )
+                        peak = sampler.stop()
 
-                    if peak.peak_vram is not None and gpu is not None:
-                        res.peak_vram_bytes = peak.peak_vram
-                        res.vram_peak_pct = (peak.peak_vram / gpu.vram_total) * 100.0
-                    if idle_gtt is not None and peak.peak_gtt is not None:
-                        res.gtt_delta_bytes = peak.peak_gtt - idle_gtt
-                    if idle_ram_used is not None and peak.peak_ram is not None:
-                        res.ram_delta_bytes = peak.peak_ram - idle_ram_used
-                    res.peak_temp_c = peak.peak_temp_c
-                    res.peak_power_w = peak.peak_power_w
+                        step_r.actual_prompt_tokens = metrics.prompt_tokens
+                        step_r.generated_tokens = metrics.completion_tokens
+                        step_r.prefill_tps = metrics.prefill_tps
+                        step_r.gen_tps = metrics.gen_tps
+                        step_r.ttft_sec = metrics.ttft_sec
+                        step_r.total_sec = metrics.total_sec
+                        step_r.timing_source = metrics.timing_source
 
-                    if metrics.error_message:
-                        combined = metrics.error_message + "\n" + server.recent_logs(10)
-                        if looks_like_oom(combined):
-                            res.status = "OOM"
-                        elif metrics.error_message.startswith("TIMEOUT"):
-                            res.status = "TIMEOUT"
-                        else:
-                            res.status = "ERROR"
-                        res.note = metrics.error_message
+                        if peak.peak_vram is not None and gpu is not None:
+                            step_r.peak_vram_bytes = peak.peak_vram
+                            step_r.vram_peak_pct = (peak.peak_vram / gpu.vram_total) * 100.0
+                            if idle_vram is not None:
+                                step_r.vram_delta_bytes = peak.peak_vram - idle_vram
+                        if idle_gtt is not None and peak.peak_gtt is not None:
+                            step_r.gtt_delta_bytes = peak.peak_gtt - idle_gtt
+                        if idle_ram_used is not None and peak.peak_ram is not None:
+                            step_r.ram_delta_bytes = peak.peak_ram - idle_ram_used
+                        step_r.peak_temp_c = peak.peak_temp_c
+                        step_r.peak_power_w = peak.peak_power_w
+
+                        if metrics.error_message:
+                            combined = metrics.error_message + "\n" + server.recent_logs(10)
+                            if looks_like_oom(combined):
+                                step_r.status = "OOM"
+                            elif metrics.error_message.startswith("TIMEOUT"):
+                                step_r.status = "TIMEOUT"
+                            else:
+                                step_r.status = "ERROR"
+                            step_r.note = metrics.error_message
+                            run_samples.append(step_r)
+                            break
+
+                        run_samples.append(step_r)
+
+                    res = aggregate_step_runs(run_samples)
+                    if res.status in ("OOM", "TIMEOUT", "ERROR"):
                         tier_stopped = True
                     else:
                         if tier_baseline_gen is None and res.gen_tps is not None and res.gen_tps > 0:
@@ -371,23 +453,19 @@ class ExternalRunner:
                     api_key=self.args.api_key,
                     send_cache_prompt_false=False,
                 )
-        except Exception:
-            pass
+        except (OSError, http.client.HTTPException, TimeoutError) as exc:
+            logger.debug("Warmup request failed (continuing): %s", exc)
 
-    def run_step(self, ctx: int) -> tuple[BenchResult, bool]:
+    def _run_once(self, ctx: int, kv_lbl: str, target_prompt: int) -> tuple[BenchResult, bool]:
         args = self.args
-        kv_lbl = args.kv_label if args.kv_label != "server" else ("ollama" if self.use_ollama else "server")
-        target_prompt = max(64, int(ctx * args.fill_ratio))
         res = BenchResult(
             context=ctx,
             kv_cache=kv_lbl,
             target_prompt_tokens=target_prompt,
+            idle_vram_bytes=self.base_vram,
             base_vram_bytes=self.base_vram,
             vram_total_bytes=self.gpu.vram_total if self.gpu else None,
         )
-
-        log_msg(args, f"→ Testing ctx={ctx} (target prompt ~{target_prompt} tok)...")
-        emit_event(args, "step_start", ctx=ctx, kv_cache=kv_lbl, target_prompt_tokens=target_prompt)
         prompt = self.calibrator.build_prompt(target_prompt)
 
         sampler = MemorySampler(gpu=self.gpu, interval=args.sample_interval)
@@ -430,6 +508,8 @@ class ExternalRunner:
         if peak.peak_vram is not None and self.gpu is not None:
             res.peak_vram_bytes = peak.peak_vram
             res.vram_peak_pct = (peak.peak_vram / self.gpu.vram_total) * 100.0
+            if self.base_vram is not None:
+                res.vram_delta_bytes = peak.peak_vram - self.base_vram
         if self.base_gtt is not None and peak.peak_gtt is not None:
             res.gtt_delta_bytes = peak.peak_gtt - self.base_gtt
         if self.base_ram is not None and peak.peak_ram is not None:
@@ -493,7 +573,27 @@ class ExternalRunner:
                 stopped = True
 
             _check_early_eos_note(res, args.max_tokens)
+        return res, stopped
 
+    def run_step(self, ctx: int) -> tuple[BenchResult, bool]:
+        args = self.args
+        kv_lbl = args.kv_label if args.kv_label != "server" else ("ollama" if self.use_ollama else "server")
+        target_prompt = max(64, int(ctx * args.fill_ratio))
+        n_runs = max(1, int(getattr(args, "runs", 1)))
+        run_tag = f", runs={n_runs}" if n_runs > 1 else ""
+
+        log_msg(args, f"→ Testing ctx={ctx} (target prompt ~{target_prompt} tok{run_tag})...")
+        emit_event(args, "step_start", ctx=ctx, kv_cache=kv_lbl, target_prompt_tokens=target_prompt)
+
+        samples: list[BenchResult] = []
+        stopped = False
+        for _ in range(n_runs):
+            sample, stopped = self._run_once(ctx, kv_lbl, target_prompt)
+            samples.append(sample)
+            if sample.status != "OK":
+                break
+
+        res = aggregate_step_runs(samples)
         emit_event(args, "step_done", result=asdict(res))
         mark = "✓" if res.status == "OK" else "✗"
         log_msg(

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import collections
+import http.client
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -14,17 +16,21 @@ from typing import Any
 
 from . import GIB
 from .backends import http_json_get, query_ollama_ps, unload_ollama_model
-from .hardware import discover_gpus, read_ram_snapshot, select_gpu
+from .hardware import GpuSnapshot, RamSnapshot, discover_gpus, read_ram_snapshot, select_gpu, subprocess_no_window_kwargs
 from .hud_common import (
     build_bench_cmd,
+    clamp_position,
     format_mini_table,
     list_json_reports,
     load_hud_config,
     render_sparkline,
     save_hud_config,
     short_gpu_name,
+    stop_subprocess_safely,
 )
 from .reports import fmt_gb, fmt_tps, format_markdown_report
+
+logger = logging.getLogger(__name__)
 
 CSS = b"""
 window.hud-win {
@@ -220,6 +226,8 @@ def run_gtk_hud(
             self.active_report: dict[str, Any] | None = None
             self.report_paths: list[Path] = []
             self.loaded_models: list[dict[str, Any]] = []
+            self._cached_gpu_snap: GpuSnapshot | None = self.gpu.read() if self.gpu else None
+            self._cached_ram_snap: RamSnapshot | None = read_ram_snapshot()
             self._alive = True
             self.lock = threading.Lock()
 
@@ -260,6 +268,7 @@ def run_gtk_hud(
 
             self._tick()
             GLib.timeout_add(500, self._tick)
+            threading.Thread(target=self._telemetry_loop, daemon=True).start()
             threading.Thread(target=self._ollama_ps_loop, daemon=True).start()
 
             if screenshot_path:
@@ -449,8 +458,17 @@ def run_gtk_hud(
             return False
 
         def _restore_position(self) -> bool:
-            if self.saved_pos is not None:
-                self.move(self.saved_pos[0], self.saved_pos[1])
+            if self.saved_pos is None:
+                return False
+            x, y = self.saved_pos
+            display = Gdk.Display.get_default()
+            if display is not None:
+                monitor = display.get_primary_monitor() or display.get_monitor(0)
+                if monitor is not None:
+                    geo = monitor.get_workarea()
+                    win_w, win_h = self.get_size()
+                    x, y = clamp_position(x, y, max(win_w, 330), max(win_h, 220), geo.x, geo.y, geo.width, geo.height)
+            self.move(x, y)
             return False
 
         def _on_drag_press(self, _widget: Gtk.Widget, event: Gdk.EventButton) -> bool:
@@ -501,6 +519,17 @@ def run_gtk_hud(
             self.btn_expand.set_label("▴" if self.expanded else "▾")
             self.resize(322, 10)
             self._schedule_persist()
+
+        def _telemetry_loop(self) -> None:
+            """Poll GPU & RAM sensors off the main GUI thread so nvidia-smi never freezes UI."""
+            interval = 1.0 if (self.gpu and self.gpu.vendor == "nvidia") else 0.5
+            while self._alive:
+                g_snap = self.gpu.read() if self.gpu else None
+                r_snap = read_ram_snapshot()
+                with self.lock:
+                    self._cached_gpu_snap = g_snap
+                    self._cached_ram_snap = r_snap
+                time.sleep(interval)
 
         def _ollama_ps_loop(self) -> None:
             while self._alive:
@@ -570,8 +599,8 @@ def run_gtk_hud(
                         for item in data.get("data") or []:
                             if isinstance(item, dict) and item.get("id"):
                                 models.append(str(item["id"]))
-                except Exception:
-                    pass
+                except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
+                    logger.debug("HUD model refresh failed: %s", exc)
                 GLib.idle_add(self._populate_models, models)
 
             threading.Thread(target=worker, daemon=True).start()
@@ -612,7 +641,8 @@ def run_gtk_hud(
         def _apply_report_file(self, path: Path) -> None:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                logger.debug("Failed reading report %s: %s", path, exc)
                 return
             self.active_report = data
             sw = data.get("sweet_spot")
@@ -642,7 +672,12 @@ def run_gtk_hud(
             self.lbl_table.set_text(f"Running: {model} ({preset})\n...")
 
             self.running_proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                **subprocess_no_window_kwargs(),
             )
             threading.Thread(target=self._watch_bench, args=(self.running_proc, out_path), daemon=True).start()
 
@@ -688,15 +723,15 @@ def run_gtk_hud(
             return False
 
         def _on_stop_bench(self, *_args: Any) -> None:
-            if self.running_proc is not None and self.running_proc.poll() is None:
-                try:
-                    self.running_proc.send_signal(signal.SIGINT)
-                except Exception:
-                    self.running_proc.terminate()
+            stop_subprocess_safely(self.running_proc)
 
         def _tick(self) -> bool:
-            gpu_snap = self.gpu.read() if self.gpu else None
-            ram_snap = read_ram_snapshot()
+            with self.lock:
+                gpu_snap = self._cached_gpu_snap
+                ram_snap = self._cached_ram_snap
+                st = self.run_state
+                step = self.current_step
+                lm = dict(self.latest_metric)
 
             if gpu_snap is not None and gpu_snap.vram_total > 0:
                 pct = (gpu_snap.vram_used / gpu_snap.vram_total) * 100.0
@@ -722,11 +757,6 @@ def run_gtk_hud(
                 parts.append(f"RAM: {ram_snap.used / GIB:.1f}/{ram_snap.total / GIB:.1f} GB")
             if parts:
                 self.lbl_mem2.set_text("  |  ".join(parts))
-
-            with self.lock:
-                st = self.run_state
-                step = self.current_step
-                lm = dict(self.latest_metric)
 
             ctx = self.lbl_status.get_style_context()
             for c in ("status-idle", "status-run", "status-err"):

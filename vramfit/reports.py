@@ -3,13 +3,37 @@
 from __future__ import annotations
 
 import json
+import logging
 import platform
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, TypeVar
 
 from . import DEFAULT_FILL_RATIO, DEFAULT_MAX_TOKENS, DEFAULT_VRAM_LIMIT_PCT, GIB, REPO_URL, __version__
+
+logger = logging.getLogger(__name__)
+
+
+class ResultLike(Protocol):
+    context: int
+    kv_cache: str
+    target_prompt_tokens: int
+    actual_prompt_tokens: int | None
+    base_vram_bytes: int | None
+    peak_vram_bytes: int | None
+    vram_peak_pct: float | None
+    gtt_delta_bytes: int | None
+    ram_delta_bytes: int | None
+    prefill_tps: float | None
+    gen_tps: float | None
+    status: str
+    note: str
+    kv_k: str | None
+    kv_v: str | None
+
+
+_R = TypeVar("_R", bound=ResultLike)
 
 
 def fmt_gb(n_bytes: int | None) -> str:
@@ -40,7 +64,7 @@ def parse_kv_spec(spec: str) -> tuple[str, str, str]:
     return k, v, f"{k}/{v}"
 
 
-def pick_recommendations(results: list[Any]) -> tuple[Any | None, Any | None]:
+def pick_recommendations(results: list[_R]) -> tuple[_R | None, _R | None]:
     """Return (sweet_spot, max_safe) among OK results."""
     ok_runs = [r for r in results if r.status == "OK"]
     if not ok_runs:
@@ -48,7 +72,7 @@ def pick_recommendations(results: list[Any]) -> tuple[Any | None, Any | None]:
 
     kv_rank = {"f16": 4, "bf16": 4, "q8_0": 3, "q5_1": 2, "q5_0": 2, "q4_1": 1, "q4_0": 1}
 
-    def score_key(r: Any) -> tuple[int, int, float]:
+    def score_key(r: _R) -> tuple[int, int, float]:
         k_score = kv_rank.get((r.kv_k or "").lower(), 0)
         v_score = kv_rank.get((r.kv_v or "").lower(), 0)
         return (r.context, k_score + v_score, r.gen_tps or 0.0)
@@ -64,7 +88,7 @@ def pick_recommendations(results: list[Any]) -> tuple[Any | None, Any | None]:
     return sweet_spot, max_safe
 
 
-def print_table(results: list[Any], use_gtt_col: bool, sweet_spot: Any | None) -> None:
+def print_table(results: list[ResultLike], use_gtt_col: bool, sweet_spot: ResultLike | None) -> None:
     delta_header = "GTT Δ" if use_gtt_col else "RAM Δ"
     headers = [
         "Context",
@@ -308,7 +332,8 @@ def run_summary_reports(directory: str) -> int:
             d = json.loads(p.read_text(encoding="utf-8"))
             if "results" not in d:
                 continue
-        except Exception:
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            logger.debug("Skipping unreadable JSON file %s: %s", p, exc)
             continue
         gpu_name = (d.get("gpu") or {}).get("name") or "-"
         m = re.search(r"\[([^\]]+)\]", gpu_name)

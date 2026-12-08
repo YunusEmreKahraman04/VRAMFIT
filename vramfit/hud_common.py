@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import platform
 import re
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -11,9 +16,62 @@ from typing import Any
 
 from . import GIB
 
+logger = logging.getLogger(__name__)
+
 REPO_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path.home() / ".config" / "vramfit" / "hud.json"
 SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
+
+
+def default_reports_dir() -> Path:
+    """Return a guaranteed user-writable directory for HUD-generated benchmark reports."""
+    if platform.system() == "Windows":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        target = base / "vramfit" / "reports"
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME")
+        base = Path(xdg) if xdg else (Path.home() / ".local" / "share")
+        target = base / "vramfit" / "reports"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def clamp_position(
+    x: int,
+    y: int,
+    win_w: int,
+    win_h: int,
+    area_x: int,
+    area_y: int,
+    area_w: int,
+    area_h: int,
+    margin: int = 8,
+) -> tuple[int, int]:
+    """Clamp restored window coordinates inside the current visible monitor workarea."""
+    safe_w = max(120, win_w)
+    safe_h = max(80, win_h)
+    max_x = max(area_x + margin, area_x + area_w - safe_w - margin)
+    max_y = max(area_y + margin, area_y + area_h - safe_h - margin)
+    clamped_x = min(max(x, area_x + margin), max_x)
+    clamped_y = min(max(y, area_y + margin), max_y)
+    return int(clamped_x), int(clamped_y)
+
+
+def stop_subprocess_safely(proc: subprocess.Popen[str] | None) -> None:
+    """Stop a child benchmark process cleanly across POSIX and Windows without killing the HUD."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if platform.system() == "Windows":
+            proc.terminate()
+        else:
+            proc.send_signal(signal.SIGINT)
+    except (OSError, ValueError) as exc:
+        logger.debug("Graceful stop failed, falling back to terminate(): %s", exc)
+        try:
+            proc.terminate()
+        except OSError as exc2:
+            logger.debug("terminate() also failed: %s", exc2)
 
 
 def short_gpu_name(name: str) -> str:
@@ -27,19 +85,32 @@ def short_gpu_name(name: str) -> str:
 
 
 def list_json_reports(base_dir: Path | None = None) -> list[Path]:
+    dirs: list[Path] = [default_reports_dir()]
     root = base_dir or REPO_DIR
-    candidates = list(root.glob("*.json"))
-    examples_dir = root / "examples"
-    if examples_dir.is_dir():
-        candidates.extend(examples_dir.glob("*.json"))
+    for d in (root, root / "examples"):
+        if d.is_dir() and d not in dirs:
+            dirs.append(d)
+
+    seen: set[Path] = set()
+    candidates: list[Path] = []
+    for d in dirs:
+        try:
+            for p in d.glob("*.json"):
+                rp = p.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    candidates.append(p)
+        except OSError as exc:
+            logger.debug("Unable to scan report dir %s: %s", d, exc)
+
     found: list[Path] = []
     for p in sorted(candidates, key=lambda x: x.stat().st_mtime, reverse=True):
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
-            if "results" in d:
+            if isinstance(d, dict) and "results" in d:
                 found.append(p)
-        except Exception:
-            continue
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            logger.debug("Skipping invalid JSON report %s: %s", p, exc)
     return found
 
 
@@ -49,8 +120,8 @@ def load_hud_config() -> dict[str, Any]:
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data
-    except Exception:
-        pass
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        logger.debug("Failed loading HUD config %s: %s", CONFIG_PATH, exc)
     return {}
 
 
@@ -58,8 +129,8 @@ def save_hud_config(cfg: dict[str, Any]) -> None:
     try:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+    except OSError as exc:
+        logger.debug("Failed saving HUD config %s: %s", CONFIG_PATH, exc)
 
 
 def install_desktop_entry(endpoint_url: str) -> Path:
@@ -110,7 +181,9 @@ def build_bench_cmd(
     out_dir: Path | None = None,
 ) -> tuple[list[str], Path]:
     safe_model = re.sub(r"[^a-zA-Z0-9._-]+", "_", model).strip("_") or "model"
-    out_path = (out_dir or REPO_DIR) / f"hud_{safe_model}_{time.strftime('%H%M%S')}.json"
+    target_dir = out_dir if out_dir is not None else default_reports_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out_path = target_dir / f"hud_{safe_model}_{time.strftime('%Y%m%d_%H%M%S')}.json"
     cmd = [
         sys.executable,
         "-u",
