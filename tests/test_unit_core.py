@@ -296,12 +296,15 @@ class TestHudCommonAndAggregation(unittest.TestCase):
         self.assertIn("-ctk q8_0", gguf_cmd)
 
     def test_pure_python_stitch_rgba_renderers(self) -> None:
-        bar = render_vram_bar_rgba(300, 12, 57.3)
-        self.assertEqual(len(bar), 300 * 12 * 4)
-        spark = render_sparkline_rgba(300, 26, [12.0, 25.0, 57.3, 62.0], alert_level="ok")
-        self.assertEqual(len(spark), 300 * 26 * 4)
-        spark_crit = render_sparkline_rgba(300, 26, [85.0, 94.0], alert_level="crit")
-        self.assertEqual(len(spark_crit), 300 * 26 * 4)
+        bar_dark = render_vram_bar_rgba(300, 10, 57.3, theme="dark")
+        bar_light = render_vram_bar_rgba(300, 10, 57.3, theme="light")
+        self.assertEqual(len(bar_dark), 300 * 10 * 4)
+        self.assertEqual(len(bar_light), 300 * 10 * 4)
+        self.assertNotEqual(bar_dark[:4], bar_light[:4])
+        spark = render_sparkline_rgba(300, 28, [12.0, 25.0, 57.3, 62.0], alert_level="ok", theme="dark")
+        self.assertEqual(len(spark), 300 * 28 * 4)
+        spark_light = render_sparkline_rgba(300, 28, [85.0, 94.0], alert_level="crit", theme="light")
+        self.assertEqual(len(spark_light), 300 * 28 * 4)
 
 
 if __name__ == "__main__":

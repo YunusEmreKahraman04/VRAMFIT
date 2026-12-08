@@ -1,4 +1,4 @@
-"""Linux GTK3 Obsidian Telemetry floating sticky HUD (1:1 Opaque Google Stitch Design)."""
+"""Linux GTK3 Minimalist Pro GUI floating HUD (1:1 Google Stitch Dark & Light Themes)."""
 
 from __future__ import annotations
 
@@ -31,306 +31,377 @@ logger = logging.getLogger(__name__)
 
 AUTO_UNLOAD_STEPS = (0, 60, 120, 300)  # Off, 1m, 2m, 5m
 
-CSS = b"""
-window.hud-win { background-color: rgba(0, 0, 0, 0); }
+THEME_TOKENS: dict[str, dict[str, str]] = {
+    "dark": {
+        "panel": "#14171c",
+        "canvas": "#0e1014",
+        "control": "#1b1f26",
+        "input": "#14161a",
+        "border": "rgba(255, 255, 255, 0.08)",
+        "border_strong": "rgba(255, 255, 255, 0.14)",
+        "border_subtle": "rgba(255, 255, 255, 0.06)",
+        "hover_bg": "rgba(255, 255, 255, 0.06)",
+        "text_pri": "#f3f4f6",
+        "text_sec": "#8b949e",
+        "text_mut": "#6e7681",
+        "accent": "#58a6ff",
+        "accent_soft": "rgba(88, 166, 255, 0.12)",
+        "accent_bdr": "rgba(88, 166, 255, 0.35)",
+        "cta_bg": "#f3f4f6",
+        "cta_hover": "#ffffff",
+        "cta_fg": "#0e1014",
+        "ok": "#3fb950",
+        "warn": "#d29922",
+        "warn_bg": "rgba(210, 153, 34, 0.16)",
+        "danger": "#f85149",
+        "danger_bg": "rgba(248, 81, 73, 0.18)",
+        "sel_bg": "rgba(88, 166, 255, 0.25)",
+        "rgb_bg": "20,23,28",
+    },
+    "light": {
+        "panel": "#ffffff",
+        "canvas": "#f8fafc",
+        "control": "#f1f5f9",
+        "input": "#ffffff",
+        "border": "#e2e8f0",
+        "border_strong": "#cbd5e1",
+        "border_subtle": "#e2e8f0",
+        "hover_bg": "rgba(15, 23, 42, 0.05)",
+        "text_pri": "#0f172a",
+        "text_sec": "#475569",
+        "text_mut": "#64748b",
+        "accent": "#2563eb",
+        "accent_soft": "rgba(37, 99, 235, 0.08)",
+        "accent_bdr": "rgba(37, 99, 235, 0.35)",
+        "cta_bg": "#0f172a",
+        "cta_hover": "#1e293b",
+        "cta_fg": "#ffffff",
+        "ok": "#16a34a",
+        "warn": "#d97706",
+        "warn_bg": "rgba(217, 119, 6, 0.12)",
+        "danger": "#dc2626",
+        "danger_bg": "rgba(220, 38, 38, 0.12)",
+        "sel_bg": "rgba(37, 99, 235, 0.16)",
+        "rgb_bg": "255,255,255",
+    },
+}
 
-/* 1:1 Opaque Obsidian Telemetry Card (#090d16) -- zero outer margin or gray halo */
-.hud-frame {
+
+def _build_css(theme: str) -> bytes:
+    t = THEME_TOKENS["light" if theme == "light" else "dark"]
+    css = f"""
+window.hud-win {{ background-color: rgba(0, 0, 0, 0); }}
+
+/* 1:1 Stitch Minimalist Pro GUI Panel -- zero outer margin or shadow halo */
+.hud-frame {{
     margin: 0px;
-    background-color: #090d16;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 12px;
+    background-color: {t["panel"]};
+    border: 1px solid {t["border_strong"]};
+    border-radius: 8px;
     box-shadow: none;
-}
-.hud-frame.pill-mode {
+}}
+.hud-frame.pill-mode {{
     border-radius: 999px;
-}
+}}
 
-/* Live Spillover / Thermal visual pulse (clean border + inset glow, zero outer halo) */
-.hud-frame.alert-warn {
-    border: 2px solid #f59e0b;
-    box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.35);
-}
-.hud-frame.alert-warn.pulse {
-    border: 2px solid #fbbf24;
-    box-shadow: inset 0 0 10px rgba(245, 158, 11, 0.35);
-}
-.hud-frame.alert-crit {
-    border: 2px solid #ef4444;
-    box-shadow: inset 0 0 0 1px rgba(239, 68, 68, 0.45);
-}
-.hud-frame.alert-crit.pulse {
-    border: 2px solid #f87171;
-    box-shadow: inset 0 0 12px rgba(239, 68, 68, 0.45);
-}
+/* Live Spillover / Thermal visual pulse (crisp border + inset glow, zero outer halo) */
+.hud-frame.alert-warn {{
+    border: 2px solid {t["warn"]};
+    box-shadow: inset 0 0 0 1px {t["warn_bg"]};
+}}
+.hud-frame.alert-warn.pulse {{
+    border: 2px solid {t["warn"]};
+    box-shadow: inset 0 0 10px {t["warn_bg"]};
+}}
+.hud-frame.alert-crit {{
+    border: 2px solid {t["danger"]};
+    box-shadow: inset 0 0 0 1px {t["danger_bg"]};
+}}
+.hud-frame.alert-crit.pulse {{
+    border: 2px solid {t["danger"]};
+    box-shadow: inset 0 0 12px {t["danger_bg"]};
+}}
 
-.pill-root { padding: 6px 12px; }
+.pill-root {{ padding: 6px 12px; }}
 
-label {
-    color: #e2e8f0;
+label {{
+    color: {t["text_pri"]};
     font-family: "Inter", "Ubuntu", "Cantarell", "DejaVu Sans", sans-serif;
-}
-.mono { font-family: "JetBrains Mono", "Ubuntu Mono", "DejaVu Sans Mono", monospace; }
+}}
+.mono {{ font-family: "JetBrains Mono", "Ubuntu Mono", "DejaVu Sans Mono", monospace; }}
 
-/* Section bands matching stitch_hud.html 1:1 */
-.sec-header {
-    padding: 9px 14px 7px 14px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-}
-.sec-hw {
-    padding: 7px 14px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-}
-.sec-vram {
-    padding: 9px 14px 9px 14px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-}
-.sec-ollama {
-    background-color: #0d1320;
-    padding: 6px 14px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-}
-.sec-telemetry {
-    padding: 9px 14px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-}
-.sec-drawer {
-    background-color: #060910;
-    padding: 10px 14px 12px 14px;
-    border-bottom-left-radius: 11px;
-    border-bottom-right-radius: 11px;
-}
+/* Section bands matching Stitch Minimalist Pro 1:1 */
+.sec-header {{
+    padding: 9px 15px 8px 15px;
+    border-bottom: 1px solid {t["border"]};
+}}
+.sec-hw {{
+    padding: 7px 15px;
+    border-bottom: 1px solid {t["border_subtle"]};
+}}
+.sec-vram {{
+    padding: 10px 15px 10px 15px;
+    border-bottom: 1px solid {t["border"]};
+}}
+.sec-ollama {{
+    background-color: {t["canvas"] if theme == "light" else "#181c22"};
+    padding: 7px 15px;
+    border-bottom: 1px solid {t["border"]};
+}}
+.sec-telemetry {{
+    padding: 10px 15px;
+    border-bottom: 1px solid {t["border"]};
+}}
+.sec-drawer {{
+    background-color: {t["canvas"]};
+    padding: 10px 15px 12px 15px;
+    border-bottom-left-radius: 7px;
+    border-bottom-right-radius: 7px;
+}}
 
-.brand-wordmark {
+.brand-wordmark {{
     font-weight: 600;
-    font-size: 10.5px;
-    color: #cbd5e1;
-    letter-spacing: 2.0px;
-}
-.dot-live { color: #10b981; font-size: 10px; }
-.dot-run  { color: #f59e0b; font-size: 10px; }
-.dot-err  { color: #ef4444; font-size: 10px; }
+    font-size: 11px;
+    color: {t["text_pri"]};
+    letter-spacing: 1.5px;
+}}
+.dot-live {{ color: {t["ok"]}; font-size: 9.5px; }}
+.dot-run  {{ color: {t["warn"]}; font-size: 9.5px; }}
+.dot-err  {{ color: {t["danger"]}; font-size: 9.5px; }}
 
-.alert-chip-warn {
-    background-color: rgba(245, 158, 11, 0.18);
-    color: #fbbf24;
-    border: 1px solid rgba(245, 158, 11, 0.45);
+.alert-chip-warn {{
+    background-color: {t["warn_bg"]};
+    color: {t["warn"]};
+    border: 1px solid {t["warn"]};
     border-radius: 99px;
     padding: 1px 6px;
     font-size: 9px;
     font-weight: 700;
-}
-.alert-chip-crit {
-    background-color: rgba(239, 68, 68, 0.22);
-    color: #fca5a5;
-    border: 1px solid rgba(239, 68, 68, 0.55);
+}}
+.alert-chip-crit {{
+    background-color: {t["danger_bg"]};
+    color: {t["danger"]};
+    border: 1px solid {t["danger"]};
     border-radius: 99px;
     padding: 1px 6px;
     font-size: 9px;
     font-weight: 700;
-}
+}}
 
-.hw-name { color: #cbd5e1; font-size: 11px; font-weight: 500; }
-.sensor-cyan { color: #22d3ee; font-size: 10.5px; font-weight: 600; }
-.muted { color: #64748b; font-size: 10px; }
-.subtle { color: #94a3b8; font-size: 10px; }
+.hw-name {{ color: {t["text_pri"]}; font-size: 11px; font-weight: 500; }}
+.sensor-sec {{ color: {t["text_sec"]}; font-size: 10.5px; font-weight: 500; }}
+.muted {{ color: {t["text_mut"]}; font-size: 10px; }}
+.subtle {{ color: {t["text_sec"]}; font-size: 10px; }}
 
-/* Frameless ghost header buttons */
-.ghost-btn {
+/* Frameless ghost micro-icon buttons */
+.ghost-btn {{
     background-color: transparent;
     background-image: none;
     border: none;
     border-radius: 5px;
-    color: #64748b;
+    color: {t["text_mut"]};
     padding: 1px 5px;
     min-height: 20px;
     min-width: 20px;
     font-size: 11px;
     box-shadow: none;
-}
-.ghost-btn:hover {
-    background-color: rgba(255, 255, 255, 0.07);
-    color: #e2e8f0;
-}
-.ghost-btn.pinned { color: #22d3ee; }
-.ghost-btn.eject { color: #94a3b8; }
-.ghost-btn.eject:hover {
-    background-color: rgba(245, 158, 11, 0.15);
-    color: #fbbf24;
-}
-.ghost-btn.close-btn:hover {
-    background-color: rgba(239, 68, 68, 0.16);
-    color: #fb7185;
-}
+}}
+.ghost-btn label {{ color: {t["text_mut"]}; }}
+.ghost-btn:hover {{
+    background-color: {t["hover_bg"]};
+    color: {t["text_pri"]};
+}}
+.ghost-btn:hover label {{ color: {t["text_pri"]}; }}
+.ghost-btn.pinned, .ghost-btn.pinned label {{ color: {t["accent"]}; }}
+.ghost-btn.eject, .ghost-btn.eject label {{ color: {t["text_sec"]}; }}
+.ghost-btn.eject:hover {{
+    background-color: {t["hover_bg"]};
+}}
+.ghost-btn.eject:hover label {{ color: {t["text_pri"]}; }}
+.ghost-btn.close-btn:hover {{
+    background-color: {t["danger_bg"]};
+}}
+.ghost-btn.close-btn:hover label {{ color: {t["danger"]}; }}
 
 /* 3-column hairline-divided telemetry strip */
-.metric-cell { padding: 1px 6px; }
-.metric-cell.left { padding-left: 0px; }
-.metric-cell.mid {
+.metric-cell {{ padding: 1px 6px; }}
+.metric-cell.left {{ padding-left: 0px; }}
+.metric-cell.mid {{
     padding: 1px 10px;
-    border-left: 1px solid rgba(255, 255, 255, 0.08);
-    border-right: 1px solid rgba(255, 255, 255, 0.08);
-}
-.metric-cell.right { padding-left: 10px; padding-right: 0px; }
-.metric-key {
-    color: #64748b;
+    border-left: 1px solid {t["border"]};
+    border-right: 1px solid {t["border"]};
+}}
+.metric-cell.right {{ padding-left: 10px; padding-right: 0px; }}
+.metric-key {{
+    color: {t["text_sec"]};
     font-size: 9px;
     font-weight: 600;
-    letter-spacing: 0.9px;
-}
-.sweet-row {
-    margin-top: 7px;
-    padding-top: 6px;
-    border-top: 1px solid rgba(255, 255, 255, 0.05);
-}
-.sweet-lbl {
-    color: #fcd34d;
+    letter-spacing: 0.8px;
+}}
+
+/* Stitch Minimalist Pro boxed Sweet Spot pill */
+.sweet-pill {{
+    margin-top: 9px;
+    padding: 5px 9px;
+    background-color: {t["control"]};
+    border: 1px solid {t["border_subtle"]};
+    border-radius: 5px;
+}}
+.sweet-lbl {{
+    color: {t["text_sec"]};
+    font-weight: 500;
+    font-size: 10px;
+}}
+
+/* Drawer inputs */
+entry {{
+    background-image: none;
+    background-color: {t["input"]};
+    color: {t["text_pri"]};
+    caret-color: {t["accent"]};
+    border: 1px solid {t["border"]};
+    border-radius: 5px;
+    padding: 2px 8px;
+    min-height: 26px;
+    font-size: 10.5px;
+    box-shadow: none;
+}}
+entry:focus {{
+    border-color: {t["accent"]};
+    box-shadow: none;
+}}
+entry selection {{
+    background-color: {t["sel_bg"]};
+    color: {t["text_pri"]};
+}}
+combobox button {{
+    background-image: none;
+    background-color: {t["input"]};
+    color: {t["text_pri"]};
+    border: 1px solid {t["border"]};
+    border-radius: 5px;
+    padding: 2px 7px;
+    min-height: 26px;
+    font-size: 10.5px;
+    box-shadow: none;
+}}
+combobox button label {{ color: {t["text_pri"]}; }}
+combobox button:hover {{ border-color: {t["border_strong"]}; }}
+
+/* High-contrast monochrome Stitch Pro Run CTA (#F3F4F6 on dark / #0F172A on light) */
+.cta-btn {{
+    background-image: none;
+    background-color: {t["cta_bg"]};
+    color: {t["cta_fg"]};
+    border: none;
+    border-radius: 5px;
     font-weight: 600;
     font-size: 10.5px;
-}
+    padding: 3px 11px;
+    min-height: 26px;
+    box-shadow: none;
+}}
+.cta-btn label {{ color: {t["cta_fg"]}; font-weight: 600; }}
+.cta-btn:hover {{ background-color: {t["cta_hover"]}; }}
 
-/* Drawer inputs (overrides Ubuntu Yaru orange focus/selection) */
-entry {
+.max-btn {{
     background-image: none;
-    background-color: #05080f;
-    color: #cbd5e1;
-    caret-color: #00e5ff;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 6px;
-    padding: 2px 8px;
-    min-height: 24px;
-    font-size: 10.5px;
+    background-color: {t["control"]};
+    color: {t["accent"]};
+    border: 1px solid {t["border"]};
+    border-radius: 5px;
+    font-weight: 600;
+    font-size: 10px;
+    padding: 3px 8px;
+    min-height: 26px;
     box-shadow: none;
-}
-entry:focus {
-    border-color: rgba(0, 229, 255, 0.55);
-    box-shadow: none;
-}
-entry selection {
-    background-color: rgba(0, 229, 255, 0.26);
-    color: #ffffff;
-}
-combobox button {
-    background-image: none;
-    background-color: #05080f;
-    color: #cbd5e1;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 6px;
-    padding: 2px 7px;
-    min-height: 24px;
-    font-size: 10.5px;
-    box-shadow: none;
-}
-combobox button:hover { border-color: rgba(0, 229, 255, 0.45); }
+}}
+.max-btn label {{ color: {t["accent"]}; font-weight: 600; }}
+.max-btn:hover {{ background-color: {t["accent_soft"]}; border-color: {t["accent_bdr"]}; }}
 
-.cta-btn {
+.stop-btn {{
     background-image: none;
-    background-color: #00e5ff;
-    color: #090d16;
-    border: none;
-    border-radius: 6px;
-    font-weight: 700;
+    background-color: {t["danger_bg"]};
+    color: {t["danger"]};
+    border: 1px solid {t["danger"]};
+    border-radius: 5px;
+    font-weight: 600;
     font-size: 10.5px;
     padding: 3px 10px;
-    min-height: 24px;
-    box-shadow: 0 0 10px rgba(0, 229, 255, 0.22);
-}
-.cta-btn label { color: #090d16; font-weight: 700; }
-.cta-btn:hover { background-color: #22d3ee; }
+    min-height: 26px;
+}}
+.stop-btn label {{ color: {t["danger"]}; font-weight: 600; }}
 
-.max-btn {
+.md-btn {{
     background-image: none;
-    background-color: rgba(0, 229, 255, 0.12);
-    color: #22d3ee;
-    border: 1px solid rgba(0, 229, 255, 0.32);
-    border-radius: 6px;
-    font-weight: 700;
+    background-color: {t["control"]};
+    color: {t["text_sec"]};
+    border: 1px solid {t["border"]};
+    border-radius: 5px;
+    font-weight: 500;
     font-size: 10px;
+    padding: 2px 8px;
+    min-height: 26px;
+    box-shadow: none;
+}}
+.md-btn label {{ color: {t["text_sec"]}; font-weight: 500; }}
+.md-btn:hover {{ border-color: {t["border_strong"]}; }}
+.md-btn:hover label {{ color: {t["text_pri"]}; }}
+
+.chip-btn {{
+    background-image: none;
+    background-color: {t["control"]};
+    color: {t["text_sec"]};
+    border: 1px solid {t["border"]};
+    border-radius: 5px;
+    font-size: 9.5px;
+    font-weight: 500;
     padding: 3px 8px;
     min-height: 24px;
     box-shadow: none;
-}
-.max-btn label { color: #22d3ee; font-weight: 700; }
-.max-btn:hover { background-color: rgba(0, 229, 255, 0.22); }
-.max-btn:hover label { color: #ffffff; }
+}}
+.chip-btn label {{ color: {t["text_sec"]}; font-weight: 500; }}
+.chip-btn:hover {{ border-color: {t["border_strong"]}; }}
+.chip-btn.active {{
+    background-color: {t["accent_soft"]};
+    border-color: {t["accent_bdr"]};
+}}
+.chip-btn.active label {{ color: {t["accent"]}; font-weight: 600; }}
 
-.stop-btn {
-    background-image: none;
-    background-color: rgba(239, 68, 68, 0.22);
-    color: #fca5a5;
-    border: 1px solid rgba(239, 68, 68, 0.55);
-    border-radius: 6px;
-    font-weight: 700;
-    font-size: 10.5px;
-    padding: 3px 10px;
-    min-height: 24px;
-}
-.md-btn {
-    background-image: none;
-    background-color: #05080f;
-    color: #cbd5e1;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 6px;
-    font-weight: 600;
-    font-size: 10px;
-    padding: 2px 7px;
-    min-height: 24px;
-    box-shadow: none;
-}
-.md-btn:hover { border-color: rgba(0, 229, 255, 0.45); color: #22d3ee; }
-
-.chip-btn {
-    background-image: none;
-    background-color: #0a101c;
-    color: #94a3b8;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 6px;
+.cmd-box {{
+    background-color: {t["input"]};
+    border: 1px solid {t["border"]};
+    border-radius: 5px;
+    padding: 4px 8px;
+}}
+.cmd-text {{
+    color: {t["text_sec"]};
     font-size: 9.5px;
-    font-weight: 600;
-    padding: 3px 7px;
-    min-height: 22px;
-    box-shadow: none;
-}
-.chip-btn:hover { border-color: rgba(255, 255, 255, 0.18); color: #e2e8f0; }
-.chip-btn.active {
-    background-color: rgba(0, 229, 255, 0.12);
-    color: #22d3ee;
-    border-color: rgba(0, 229, 255, 0.38);
-}
+}}
 
-.cmd-box {
-    background-color: #05080f;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 6px;
-    padding: 4px 7px;
-}
-.cmd-text {
-    color: #94a3b8;
-    font-size: 9.5px;
-}
-
-.results-well {
+.results-well {{
     background-color: transparent;
     padding: 4px 0px 2px 0px;
     font-size: 10px;
-}
+}}
 
-.procs-well {
-    background-color: #05080f;
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 7px;
-    padding: 6px 8px;
-}
-.sec-mini-title {
-    color: #64748b;
+.procs-well {{
+    background-color: {t["input"]};
+    border: 1px solid {t["border"]};
+    border-radius: 6px;
+    padding: 6px 9px;
+}}
+.sec-mini-title {{
+    color: {t["text_mut"]};
     font-size: 9px;
-    font-weight: 700;
-    letter-spacing: 1.0px;
-}
-.procs-text {
+    font-weight: 600;
+    letter-spacing: 0.9px;
+}}
+.procs-text {{
     font-size: 9.5px;
-}
+}}
 """
+    return css.encode("ascii")
 
 
 def run_gtk_hud(
@@ -340,6 +411,7 @@ def run_gtk_hud(
     record_gif_path: str | None = None,
     force_expanded: bool = False,
     force_pill: bool = False,
+    force_theme: str | None = None,
 ) -> int:
     if os.environ.get("DISPLAY") and "GDK_BACKEND" not in os.environ:
         os.environ["GDK_BACKEND"] = "x11"
@@ -377,6 +449,8 @@ def run_gtk_hud(
                 notify_enabled=notify_on,
             )
 
+            saved_theme = str(saved.get("theme") or "dark")
+            self.theme: str = force_theme if force_theme in ("dark", "light") else (saved_theme if saved_theme in ("dark", "light") else "dark")
             self.pinned: bool = bool(saved.get("pinned", True))
             self.pill_mode: bool = True if force_pill else (False if (force_expanded or record_gif_path) else bool(saved.get("pill_mode", False)))
             self.expanded: bool = True if (force_expanded or record_gif_path) else bool(saved.get("expanded", False))
@@ -395,7 +469,7 @@ def run_gtk_hud(
             self.selected_gguf: str | None = None
             self.report_paths: list[Path] = []
             self._bar_w = 340
-            self._bar_h = 12
+            self._bar_h = 10
             self._spark_w = 340
             self._spark_h = 28
 
@@ -415,11 +489,11 @@ def run_gtk_hud(
                 self.set_visual(visual)
             self.get_style_context().add_class("hud-win")
 
-            provider = Gtk.CssProvider()
-            provider.load_from_data(CSS)
+            self._css_provider = Gtk.CssProvider()
             Gtk.StyleContext.add_provider_for_screen(
-                Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                Gdk.Screen.get_default(), self._css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
             )
+            self._apply_theme_css()
 
             self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
             self.connect("button-press-event", self._on_drag_press)
@@ -449,6 +523,21 @@ def run_gtk_hud(
             elif record_gif_path:
                 GLib.timeout_add(300, self._capture_gif_frame, record_gif_path)
 
+        def _tk(self) -> dict[str, str]:
+            return THEME_TOKENS[self.theme]
+
+        def _apply_theme_css(self) -> None:
+            self._css_provider.load_from_data(_build_css(self.theme))
+
+        def _toggle_theme(self, *_args: Any) -> None:
+            self.theme = "light" if self.theme == "dark" else "dark"
+            self._apply_theme_css()
+            self._update_gpu_header_markup()
+            if self.active_report is not None:
+                self._render_active_report_widgets()
+            self._tick()
+            self._schedule_persist()
+
         def _grab_pil_frame(self) -> Any | None:
             from PIL import Image  # type: ignore[import-untyped]
 
@@ -464,7 +553,8 @@ def run_gtk_hud(
             if mode != "RGBA":
                 return img.convert("P", palette=Image.Palette.ADAPTIVE, colors=255)
             alpha = img.split()[3]
-            rgb = Image.new("RGB", img.size, (9, 13, 22))
+            bg_tuple = (255, 255, 255) if self.theme == "light" else (20, 23, 28)
+            rgb = Image.new("RGB", img.size, bg_tuple)
             rgb.paste(img, (0, 0), alpha)
             pal = rgb.convert("P", palette=Image.Palette.ADAPTIVE, colors=255)
             mask = Image.eval(alpha, lambda a: 255 if a <= 128 else 0)
@@ -526,12 +616,12 @@ def run_gtk_hud(
             self.pill_box.pack_end(self.btn_pill_eject, False, False, 0)
             self.frame_box.pack_start(self.pill_box, False, False, 0)
 
-            # === 02: FULL OPAQUE STITCH TELEMETRY CARD ===
+            # === 02: FULL STITCH MINIMALIST PRO PANEL ===
             self.full_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-            self.full_box.set_size_request(330, -1)
+            self.full_box.set_size_request(340, -1)
             self.frame_box.pack_start(self.full_box, True, True, 0)
 
-            # (a) Minimal Ghost Header Bar
+            # (a) Minimal Header Bar
             sec_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
             sec_hdr.get_style_context().add_class("sec-header")
             self.lbl_dot = Gtk.Label(label="●")
@@ -545,6 +635,7 @@ def run_gtk_hud(
             sec_hdr.pack_start(self.lbl_alert_chip, False, False, 2)
             sec_hdr.pack_start(Gtk.Box(), True, True, 0)
 
+            self.btn_theme = self._ghost_btn("◐", "Switch Dark / Light theme", self._toggle_theme)
             self.btn_left = self._ghost_btn("↤", "Snap top-left", lambda *_: self._snap_corner("left"))
             self.btn_right = self._ghost_btn("↦", "Snap top-right", lambda *_: self._snap_corner("right"))
             self.btn_pin = self._ghost_btn("📌", "Always on top", self._toggle_pin)
@@ -554,7 +645,7 @@ def run_gtk_hud(
             self.btn_expand = self._ghost_btn("▾", "Toggle benchmark & processes drawer", self._toggle_drawer)
             btn_close = self._ghost_btn("✕", "Close", lambda *_: self.destroy())
             btn_close.get_style_context().add_class("close-btn")
-            for b in (self.btn_left, self.btn_right, self.btn_pin, self.btn_pill, self.btn_expand, btn_close):
+            for b in (self.btn_theme, self.btn_left, self.btn_right, self.btn_pin, self.btn_pill, self.btn_expand, btn_close):
                 sec_hdr.pack_start(b, False, False, 0)
             self.full_box.pack_start(sec_hdr, False, False, 0)
 
@@ -565,14 +656,14 @@ def run_gtk_hud(
             self.lbl_gpu.get_style_context().add_class("hw-name")
             self._update_gpu_header_markup()
             self.lbl_sensors = Gtk.Label(label="", xalign=1)
-            self.lbl_sensors.get_style_context().add_class("sensor-cyan")
+            self.lbl_sensors.get_style_context().add_class("sensor-sec")
             self.lbl_sensors.get_style_context().add_class("mono")
             sec_hw.pack_start(self.lbl_gpu, True, True, 0)
             sec_hw.pack_end(self.lbl_sensors, False, False, 0)
             self.full_box.pack_start(sec_hw, False, False, 0)
 
-            # (c) Hero VRAM Block (Readout + 1:1 Gradient Bar w/ 92% Tick + Smooth Cyan Oscilloscope Sparkline + GTT/RAM)
-            sec_vram = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+            # (c) Hero VRAM Block
+            sec_vram = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             sec_vram.get_style_context().add_class("sec-vram")
 
             vram_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -586,12 +677,16 @@ def run_gtk_hud(
 
             self.img_vram_bar = Gtk.Image()
             self.img_vram_bar.set_halign(Gtk.Align.FILL)
-            self.img_vram_bar.set_from_pixbuf(_rgba_to_pixbuf(render_vram_bar_rgba(self._bar_w, self._bar_h, 0.0), self._bar_w, self._bar_h))
+            self.img_vram_bar.set_from_pixbuf(
+                _rgba_to_pixbuf(render_vram_bar_rgba(self._bar_w, self._bar_h, 0.0, theme=self.theme), self._bar_w, self._bar_h)
+            )
             sec_vram.pack_start(self.img_vram_bar, False, False, 0)
 
             self.img_spark = Gtk.Image()
             self.img_spark.set_halign(Gtk.Align.FILL)
-            self.img_spark.set_from_pixbuf(_rgba_to_pixbuf(render_sparkline_rgba(self._spark_w, self._spark_h, [0.0, 0.0]), self._spark_w, self._spark_h))
+            self.img_spark.set_from_pixbuf(
+                _rgba_to_pixbuf(render_sparkline_rgba(self._spark_w, self._spark_h, [0.0, 0.0], theme=self.theme), self._spark_w, self._spark_h)
+            )
             sec_vram.pack_start(self.img_spark, False, False, 0)
 
             mem_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -613,7 +708,6 @@ def run_gtk_hud(
             self.lbl_loaded = Gtk.Label(xalign=0)
             self.lbl_loaded.get_style_context().add_class("mono")
             self.lbl_loaded.set_ellipsize(3)
-            self.lbl_loaded.set_markup("<span foreground='#64748b' font='10'>VRAM idle · no loaded Ollama model</span>")
             self.btn_eject = self._ghost_btn("⏏", "Unload active Ollama models from VRAM", self._on_eject)
             self.btn_eject.get_style_context().add_class("eject")
             self.btn_eject.set_sensitive(False)
@@ -621,7 +715,7 @@ def run_gtk_hud(
             sec_ol.pack_end(self.btn_eject, False, False, 0)
             self.full_box.pack_start(sec_ol, False, False, 0)
 
-            # (e) 3-Column Hairline-Divided Telemetry Strip + Gold Sweet Spot
+            # (e) 3-Column Hairline-Divided Telemetry Strip + Subtle Boxed Sweet Spot Pill
             sec_tel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             sec_tel.get_style_context().add_class("sec-telemetry")
             grid = Gtk.Grid(column_homogeneous=True, column_spacing=0)
@@ -631,7 +725,7 @@ def run_gtk_hud(
             sec_tel.pack_start(grid, False, False, 0)
 
             foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-            foot.get_style_context().add_class("sweet-row")
+            foot.get_style_context().add_class("sweet-pill")
             self.lbl_sweet = Gtk.Label(label="★ No report yet", xalign=0)
             self.lbl_sweet.get_style_context().add_class("sweet-lbl")
             self.lbl_sweet.get_style_context().add_class("mono")
@@ -643,8 +737,8 @@ def run_gtk_hud(
             sec_tel.pack_start(foot, False, False, 0)
             self.full_box.pack_start(sec_tel, False, False, 0)
 
-            # (f) Expandable Recessed Drawer (#060910)
-            self.drawer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            # (f) Expandable Drawer
+            self.drawer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
             self.drawer_box.get_style_context().add_class("sec-drawer")
 
             url_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
@@ -653,7 +747,11 @@ def run_gtk_hud(
             self.ent_url.set_can_focus(True)
             self.ent_url.set_tooltip_text("LLM server URL (Ollama :11434, llama-server :8080, LM Studio :1234)")
             self.ent_url.connect("activate", self._on_apply_url)
-            btn_url = self._ghost_btn("↻", "Apply URL and refresh models", self._on_apply_url)
+            btn_url = Gtk.Button(label="↻")
+            btn_url.set_tooltip_text("Apply URL and refresh models")
+            btn_url.set_can_focus(False)
+            btn_url.get_style_context().add_class("md-btn")
+            btn_url.connect("clicked", self._on_apply_url)
             url_row.pack_start(self.ent_url, True, True, 0)
             url_row.pack_end(btn_url, False, False, 0)
             self.drawer_box.pack_start(url_row, False, False, 0)
@@ -670,7 +768,7 @@ def run_gtk_hud(
                 self.drawer_box.pack_start(self.cmb_gpu, False, False, 0)
 
             # Model + GGUF picker + Preset
-            row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
             self.cmb_model = Gtk.ComboBoxText()
             self.cmb_model.set_hexpand(True)
             self.cmb_model.connect("changed", self._on_model_changed)
@@ -688,8 +786,8 @@ def run_gtk_hud(
             row1.pack_start(self.cmb_preset, False, False, 0)
             self.drawer_box.pack_start(row1, False, False, 0)
 
-            # Run + 1-click Find Max Safe Ctx + Report selector + MD Copy
-            row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            # Run CTA + 1-click Max Ctx + Report selector + MD Copy
+            row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
             self.btn_start = Gtk.Button(label="▶ Run")
             self.btn_start.set_can_focus(False)
             self.btn_start.get_style_context().add_class("cta-btn")
@@ -739,15 +837,14 @@ def run_gtk_hud(
             self.cmd_box.pack_end(self.btn_copy_cmd, False, False, 0)
             self.drawer_box.pack_start(self.cmd_box, False, False, 0)
 
-            # Razor-Sharp Monospace Results Table
+            # Precision Monospace Results Table
             self.lbl_table = Gtk.Label(xalign=0, yalign=0)
             self.lbl_table.get_style_context().add_class("mono")
             self.lbl_table.get_style_context().add_class("results-well")
             self.lbl_table.set_selectable(True)
-            self.lbl_table.set_markup("<span foreground='#64748b'>No measurements yet.</span>")
             self.drawer_box.pack_start(self.lbl_table, False, False, 0)
 
-            # Top VRAM Processes ("VRAM'i Kim Yiyor?")
+            # Top VRAM Processes
             procs_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             procs_box.get_style_context().add_class("procs-well")
             procs_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -760,12 +857,11 @@ def run_gtk_hud(
             self.lbl_procs = Gtk.Label(xalign=0, yalign=0)
             self.lbl_procs.get_style_context().add_class("mono")
             self.lbl_procs.get_style_context().add_class("procs-text")
-            self.lbl_procs.set_markup("<span foreground='#64748b'>Scanning GPU processes...</span>")
             procs_box.pack_start(procs_hdr, False, False, 0)
             procs_box.pack_start(self.lbl_procs, False, False, 0)
             self.drawer_box.pack_start(procs_box, False, False, 0)
 
-            # Guardrails Footer: Idle Auto-Unload Guardian + Spillover Desktop Alerts
+            # Guardrails Footer
             guard_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             self.btn_auto_unload = Gtk.Button(label="")
             self.btn_auto_unload.set_can_focus(False)
@@ -788,13 +884,14 @@ def run_gtk_hud(
             self.set_focus(None)
 
         def _update_gpu_header_markup(self) -> None:
+            t = self._tk()
             g = self.ctrl.gpu
             if g:
                 safe_name = short_gpu_name(g.name).replace("&", "&amp;")
                 self.lbl_gpu.set_markup(
-                    f"<span foreground='#cbd5e1'>{safe_name}</span> "
-                    f"<span foreground='#64748b'>·</span> "
-                    f"<span foreground='#94a3b8'>{g.vram_total / GIB:.0f}G</span>"
+                    f"<span foreground='{t['text_pri']}'>{safe_name}</span> "
+                    f"<span foreground='{t['text_mut']}'>·</span> "
+                    f"<span foreground='{t['text_sec']}'>{g.vram_total / GIB:.0f}G</span>"
                 )
             else:
                 self.lbl_gpu.set_text("No GPU sensor")
@@ -816,22 +913,23 @@ def run_gtk_hud(
             k.get_style_context().add_class("mono")
             v = Gtk.Label(xalign=0)
             v.get_style_context().add_class("mono")
-            v.set_markup("<span foreground='#64748b'>-</span>")
+            v.set_markup(f"<span foreground='{self._tk()['text_mut']}'>-</span>")
             box.pack_start(k, False, False, 0)
             box.pack_start(v, False, False, 0)
             grid.attach(box, col, 0, 1, 1)
             return v
 
-        def _set_metric_markup(self, lbl: Gtk.Label, raw_str: str, accent: str = "#f1f5f9", unit_col: str = "#64748b") -> None:
+        def _set_metric_markup(self, lbl: Gtk.Label, raw_str: str) -> None:
+            t = self._tk()
             if not raw_str or raw_str == "-":
-                lbl.set_markup("<span foreground='#64748b'>-</span>")
+                lbl.set_markup(f"<span foreground='{t['text_mut']}'>-</span>")
                 return
             parts = raw_str.split(" ", 1)
             num = parts[0]
             unit = parts[1] if len(parts) > 1 else ""
             lbl.set_markup(
-                f"<span foreground='{accent}' font='11.5'><b>{num}</b></span>"
-                + (f" <span foreground='{unit_col}' font='9'>{unit}</span>" if unit else "")
+                f"<span foreground='{t['text_pri']}' font='12'><b>{num}</b></span>"
+                + (f" <span foreground='{t['text_sec']}' font='9'>{unit}</span>" if unit else "")
             )
 
         def _sync_guardrail_buttons(self) -> None:
@@ -880,7 +978,7 @@ def run_gtk_hud(
                 self.drawer_box.set_visible(self.expanded)
                 self.ctrl.set_processes_polling(self.expanded)
                 self.btn_expand.set_label("▴" if self.expanded else "▾")
-                self.resize(330, 10)
+                self.resize(340, 10)
             self.set_focus(None)
 
         def _toggle_pill(self, *_args: Any) -> None:
@@ -897,6 +995,7 @@ def run_gtk_hud(
                 {
                     "x": x,
                     "y": y,
+                    "theme": self.theme,
                     "pinned": self.pinned,
                     "expanded": self.expanded,
                     "pill_mode": self.pill_mode,
@@ -946,7 +1045,7 @@ def run_gtk_hud(
             geo = monitor.get_workarea()
             win_w, _win_h = self.get_size()
             margin = 14
-            x = geo.x + margin if side == "left" else geo.x + geo.width - max(win_w, 344) - margin
+            x = geo.x + margin if side == "left" else geo.x + geo.width - max(win_w, 356) - margin
             self.move(x, geo.y + margin)
             self._schedule_persist()
             return False
@@ -1023,11 +1122,12 @@ def run_gtk_hud(
             if self.ctrl.unload_models_async(lambda models: GLib.idle_add(self._render_loaded, models, None)):
                 self.btn_eject.set_sensitive(False)
                 self.btn_pill_eject.set_sensitive(False)
-                self.lbl_loaded.set_markup("<span foreground='#f59e0b' font='10'>Unloading VRAM...</span>")
+                self.lbl_loaded.set_markup(f"<span foreground='{self._tk()['warn']}' font='10'>Unloading VRAM...</span>")
 
         def _render_loaded(self, models: list[dict[str, Any]], idle_rem: int | None) -> bool:
+            t = self._tk()
             if not models:
-                self.lbl_loaded.set_markup("<span foreground='#64748b' font='10'>VRAM idle · no loaded Ollama model</span>")
+                self.lbl_loaded.set_markup(f"<span foreground='{t['text_mut']}' font='10'>VRAM idle · no loaded Ollama model</span>")
                 self.btn_eject.set_sensitive(False)
                 self.btn_pill_eject.set_sensitive(False)
                 return False
@@ -1039,24 +1139,24 @@ def run_gtk_hud(
             idle_tag = ""
             if idle_rem is not None:
                 mm, ss = divmod(idle_rem, 60)
-                idle_tag = f" <span foreground='#64748b'>·</span> <span foreground='#94a3b8'>⏱{mm}:{ss:02d}</span>"
+                idle_tag = f" <span foreground='{t['text_mut']}'>·</span> <span foreground='{t['accent']}'>⏱{mm}:{ss:02d}</span>"
             if gpu_pct < 98.0:
                 self.lbl_loaded.set_markup(
-                    f"<span foreground='#f59e0b'>⚠</span> "
-                    f"<span foreground='#fbbf24'><b>{name}{extra}</b></span> "
-                    f"<span foreground='#64748b'>·</span> "
-                    f"<span foreground='#f59e0b'>{gpu_pct:.0f}% GPU</span> "
-                    f"<span foreground='#64748b'>·</span> "
-                    f"<span foreground='#22d3ee'>{gb:.1f}G</span>{idle_tag}"
+                    f"<span foreground='{t['warn']}'>⚠</span> "
+                    f"<span foreground='{t['text_pri']}'><b>{name}{extra}</b></span> "
+                    f"<span foreground='{t['text_mut']}'>·</span> "
+                    f"<span foreground='{t['warn']}'>{gpu_pct:.0f}% GPU</span> "
+                    f"<span foreground='{t['text_mut']}'>·</span> "
+                    f"<span foreground='{t['text_pri']}'>{gb:.1f}G</span>{idle_tag}"
                 )
             else:
                 self.lbl_loaded.set_markup(
-                    f"<span foreground='#10b981'>●</span> "
-                    f"<span foreground='#f1f5f9'><b>{name}{extra}</b></span> "
-                    f"<span foreground='#64748b'>·</span> "
-                    f"<span foreground='#cbd5e1'>100% GPU</span> "
-                    f"<span foreground='#64748b'>·</span> "
-                    f"<span foreground='#22d3ee'>{gb:.1f}G</span>{idle_tag}"
+                    f"<span foreground='{t['ok']}'>●</span> "
+                    f"<span foreground='{t['text_pri']}'><b>{name}{extra}</b></span> "
+                    f"<span foreground='{t['text_mut']}'>·</span> "
+                    f"<span foreground='{t['text_sec']}'>100% GPU</span> "
+                    f"<span foreground='{t['text_mut']}'>·</span> "
+                    f"<span foreground='{t['text_pri']}'>{gb:.1f}G</span>{idle_tag}"
                 )
             self.btn_eject.set_sensitive(True)
             self.btn_pill_eject.set_sensitive(True)
@@ -1100,6 +1200,31 @@ def run_gtk_hud(
             if 0 <= idx < len(self.report_paths):
                 self._apply_report(self.report_paths[idx])
 
+        def _render_active_report_widgets(self) -> None:
+            data = self.active_report
+            if not data:
+                return
+            t = self._tk()
+            sw = data.get("sweet_spot")
+            results = data.get("results") or []
+            ok_rows = [r for r in results if r.get("status") == "OK"]
+            ref = sw or (ok_rows[-1] if ok_rows else None)
+            if ref:
+                self._set_metric_markup(self.val_prefill, fmt_tps(ref.get("prefill_tps")))
+                self._set_metric_markup(self.val_gen, fmt_tps(ref.get("gen_tps")))
+                self._set_metric_markup(self.val_peak, fmt_gb(ref.get("peak_vram_bytes")))
+            if sw:
+                self.lbl_sweet.set_markup(
+                    f"<span foreground='{t['text_pri']}'>★ <b>Sweet Spot</b></span> "
+                    f"<span foreground='{t['text_mut']}'>·</span> "
+                    f"<span foreground='{t['text_sec']}'>ctx={sw['context']}</span> "
+                    f"<span foreground='{t['text_mut']}'>·</span> "
+                    f"<span foreground='{t['text_pri']}'><b>{fmt_tps(sw.get('gen_tps'))}</b></span>"
+                )
+            else:
+                self.lbl_sweet.set_markup(f"<span foreground='{t['text_mut']}'>★ No Sweet Spot</span>")
+            self.lbl_table.set_markup(format_mini_table_pango(results, sw, theme=self.theme))
+
         def _apply_report(self, path: Path) -> None:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -1107,19 +1232,7 @@ def run_gtk_hud(
                 logger.debug("Failed loading report %s: %s", path, exc)
                 return
             self.active_report = data
-            sw = data.get("sweet_spot")
-            results = data.get("results") or []
-            ok_rows = [r for r in results if r.get("status") == "OK"]
-            ref = sw or (ok_rows[-1] if ok_rows else None)
-            if ref:
-                self._set_metric_markup(self.val_prefill, fmt_tps(ref.get("prefill_tps")), "#f1f5f9")
-                self._set_metric_markup(self.val_gen, fmt_tps(ref.get("gen_tps")), "#22d3ee", "#0891b2")
-                self._set_metric_markup(self.val_peak, fmt_gb(ref.get("peak_vram_bytes")), "#f1f5f9")
-            if sw:
-                self.lbl_sweet.set_text(f"★ Sweet Spot · ctx={sw['context']} · {fmt_tps(sw.get('gen_tps'))}")
-            else:
-                self.lbl_sweet.set_text("★ No Sweet Spot")
-            self.lbl_table.set_markup(format_mini_table_pango(results, sw))
+            self._render_active_report_widgets()
 
             self.active_cmd = build_recommended_command(data)
             if self.active_cmd:
@@ -1138,14 +1251,14 @@ def run_gtk_hud(
                 preset=preset,
                 gguf_path=gguf,
                 on_table=lambda txt: GLib.idle_add(self.lbl_table.set_text, txt),
-                on_rows=lambda rows: GLib.idle_add(self.lbl_table.set_markup, format_mini_table_pango(rows)),
+                on_rows=lambda rows: GLib.idle_add(self.lbl_table.set_markup, format_mini_table_pango(rows, theme=self.theme)),
                 on_finish=lambda rc, out_p: GLib.idle_add(self._on_bench_finished, rc, out_p),
             )
             if started:
                 self.btn_start.set_visible(False)
                 self.btn_find_max.set_visible(False)
                 self.btn_stop.set_visible(True)
-                self.lbl_table.set_markup(f"<span foreground='#22d3ee'>Running {model} ({preset})...</span>")
+                self.lbl_table.set_markup(f"<span foreground='{self._tk()['accent']}'>Running {model} ({preset})...</span>")
 
         def _on_bench_finished(self, _rc: int, out_path: Path) -> bool:
             self.btn_stop.set_visible(False)
@@ -1181,6 +1294,7 @@ def run_gtk_hud(
             self.lbl_alert_chip.set_visible(True)
 
         def _tick(self) -> bool:
+            t = self._tk()
             st = self.ctrl.snapshot()
             gpu_snap, ram_snap = st.gpu_snap, st.ram_snap
             alert = st.alert
@@ -1196,32 +1310,34 @@ def run_gtk_hud(
                 pct = (gpu_snap.vram_used / gpu_snap.vram_total) * 100.0
                 pct_str = f"{pct:.1f}%"
                 used_short = f"{used_g:.1f}/{tot_g:.1f} GB"
-                pct_col = "#ef4444" if (pct >= 92 or alert.level == "crit") else ("#f59e0b" if (pct >= 78 or alert.level == "warn") else "#34d399")
+                pct_col = t["danger"] if (pct >= 92 or alert.level == "crit") else (t["warn"] if (pct >= 85 or alert.level == "warn") else t["text_pri"])
                 self.lbl_vram_hero.set_markup(
-                    f"<span foreground='#ffffff' font='14'><b>{used_g:.2f}</b></span>"
-                    f" <span foreground='#64748b' font='10.5'>/ {tot_g:.2f} GB</span>"
+                    f"<span foreground='{t['text_pri']}' font='14'><b>{used_g:.2f}</b></span>"
+                    f" <span foreground='{t['text_sec']}' font='10.5'>/ {tot_g:.2f} GB</span>"
                 )
                 self.lbl_vram_pct.set_markup(f"<span foreground='{pct_col}' font='12'><b>{pct_str}</b></span>")
 
                 # Match full inner card width edge-to-edge dynamically
                 alloc_w = self.full_box.get_allocated_width()
-                target_w = max(302, alloc_w - 28) if alloc_w > 320 else self._bar_w
+                target_w = max(310, alloc_w - 30) if alloc_w > 320 else self._bar_w
                 self._bar_w = target_w
                 self._spark_w = target_w
 
-                # Seed initial sparkline smoothly at live VRAM instead of jumping from 0%
                 if not self.spark_pts:
                     self.spark_pts.extend([pct] * 44)
                 else:
                     self.spark_pts.append(pct)
 
-                # 1:1 Stitch pixbuf VRAM bar (gradient + 92% rose tick) & oscilloscope sparkline
                 self.img_vram_bar.set_from_pixbuf(
-                    _rgba_to_pixbuf(render_vram_bar_rgba(self._bar_w, self._bar_h, pct), self._bar_w, self._bar_h)
+                    _rgba_to_pixbuf(
+                        render_vram_bar_rgba(self._bar_w, self._bar_h, pct, theme=self.theme, alert_level=alert.level),
+                        self._bar_w,
+                        self._bar_h,
+                    )
                 )
                 self.img_spark.set_from_pixbuf(
                     _rgba_to_pixbuf(
-                        render_sparkline_rgba(self._spark_w, self._spark_h, list(self.spark_pts), alert_level=alert.level),
+                        render_sparkline_rgba(self._spark_w, self._spark_h, list(self.spark_pts), alert_level=alert.level, theme=self.theme),
                         self._spark_w,
                         self._spark_h,
                     )
@@ -1239,9 +1355,9 @@ def run_gtk_hud(
                 self.lbl_sensors.set_text(" · ".join(sens))
 
             if gpu_snap is not None and gpu_snap.gtt_used is not None:
-                gtt_col = "#fbbf24" if alert.badge == "SPILLOVER" else "#e2e8f0"
+                gtt_col = t["warn"] if alert.badge == "SPILLOVER" else t["text_pri"]
                 self.lbl_gtt.set_markup(
-                    f"<span foreground='#64748b' font='9.5'>GTT</span> "
+                    f"<span foreground='{t['text_sec']}' font='9.5'>GTT</span> "
                     f"<span foreground='{gtt_col}' font='9.5'>{gpu_snap.gtt_used / GIB:.2f} GB</span>"
                 )
                 self.lbl_mem_dot.set_visible(True)
@@ -1251,31 +1367,31 @@ def run_gtk_hud(
 
             if ram_snap is not None:
                 self.lbl_ram.set_markup(
-                    f"<span foreground='#64748b' font='9.5'>RAM</span> "
-                    f"<span foreground='#e2e8f0' font='9.5'>{ram_snap.used / GIB:.1f}/{ram_snap.total / GIB:.1f} GB</span>"
+                    f"<span foreground='{t['text_sec']}' font='9.5'>RAM</span> "
+                    f"<span foreground='{t['text_pri']}' font='9.5'>{ram_snap.used / GIB:.1f}/{ram_snap.total / GIB:.1f} GB</span>"
                 )
 
-            # Compact Pill single-row readout: 13.1/20.0 GB · 62°C · 142W · qwen3:14b [⏏] [⤢]
-            pill_parts = [f"<span foreground='#f8fafc'><b>{used_short}</b></span>"]
+            # Compact Pill single-row readout
+            pill_parts = [f"<span foreground='{t['text_pri']}'><b>{used_short}</b></span>"]
             if temp_short:
-                t_col = "#ef4444" if (gpu_snap and gpu_snap.temp_c and gpu_snap.temp_c >= 88) else "#22d3ee"
+                t_col = t["danger"] if (gpu_snap and gpu_snap.temp_c and gpu_snap.temp_c >= 88) else t["text_sec"]
                 pill_parts.append(f"<span foreground='{t_col}'>{temp_short}</span>")
             if pwr_short:
-                pill_parts.append(f"<span foreground='#cbd5e1'>{pwr_short}</span>")
+                pill_parts.append(f"<span foreground='{t['text_sec']}'>{pwr_short}</span>")
             if st.loaded_models:
                 m_name = str(st.loaded_models[0].get("name") or "")[:16].replace("&", "&amp;")
-                pill_parts.append(f"<span foreground='#10b981'>{m_name}</span>")
+                pill_parts.append(f"<span foreground='{t['text_pri']}'>{m_name}</span>")
             elif alert.level != "ok":
-                a_col = "#fca5a5" if alert.level == "crit" else "#fbbf24"
+                a_col = t["danger"] if alert.level == "crit" else t["warn"]
                 pill_parts.append(f"<span foreground='{a_col}'><b>{alert.badge}</b></span>")
             else:
-                pill_parts.append("<span foreground='#64748b'>idle</span>")
-            self.lbl_pill_text.set_markup(" <span foreground='#334155'>·</span> ".join(pill_parts))
+                pill_parts.append(f"<span foreground='{t['text_mut']}'>idle</span>")
+            self.lbl_pill_text.set_markup(f" <span foreground='{t['text_mut']}'>|</span> ".join(pill_parts))
 
             self._render_loaded(st.loaded_models, st.idle_remaining_sec)
 
             if self.expanded:
-                self.lbl_procs.set_markup(format_vram_processes_pango(st.top_processes))
+                self.lbl_procs.set_markup(format_vram_processes_pango(st.top_processes, theme=self.theme))
 
             for dot in (self.lbl_dot, self.lbl_pill_dot):
                 dctx = dot.get_style_context()
@@ -1291,9 +1407,9 @@ def run_gtk_hud(
             if st.run_state == "running":
                 self.lbl_step.set_text(st.current_step)
                 if st.latest_metric:
-                    self._set_metric_markup(self.val_prefill, st.latest_metric.get("prefill", "-"), "#f1f5f9")
-                    self._set_metric_markup(self.val_gen, st.latest_metric.get("gen", "-"), "#22d3ee", "#0891b2")
-                    self._set_metric_markup(self.val_peak, st.latest_metric.get("peak", "-"), "#f1f5f9")
+                    self._set_metric_markup(self.val_prefill, st.latest_metric.get("prefill", "-"))
+                    self._set_metric_markup(self.val_gen, st.latest_metric.get("gen", "-"))
+                    self._set_metric_markup(self.val_peak, st.latest_metric.get("peak", "-"))
             else:
                 self.lbl_step.set_text("")
             return True

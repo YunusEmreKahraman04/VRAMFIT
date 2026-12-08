@@ -28,25 +28,32 @@ logger = logging.getLogger(__name__)
 AUTO_UNLOAD_STEPS = (0, 60, 120, 300)
 
 
-def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
+def run_tk_hud(endpoint_url: str, gpu_selector: str | None, force_theme: str | None = None) -> int:
     import tkinter as tk
     from tkinter import filedialog, ttk
 
-    BG = "#090d16"
-    OL_BG = "#0d1320"
-    DRAWER_BG = "#060910"
-    BOX_BG = "#05080f"
-    BORDER_OUT = "#020409"
-    BORDER_IN = "#1f2937"
-    TEXT = "#f8fafc"
-    MUTED = "#94a3b8"
-    DIM = "#64748b"
-    ACCENT = "#00e5ff"
-    CYAN = "#22d3ee"
-    OK = "#10b981"
-    WARN = "#f59e0b"
-    BAD = "#ef4444"
-    SWEET = "#fcd34d"
+    saved_init = load_hud_config()
+    theme = force_theme if force_theme in ("dark", "light") else str(saved_init.get("theme") or "dark")
+    is_light = theme == "light"
+
+    BG = "#ffffff" if is_light else "#14171c"
+    OL_BG = "#f8fafc" if is_light else "#181c22"
+    DRAWER_BG = "#f8fafc" if is_light else "#0e1014"
+    BOX_BG = "#ffffff" if is_light else "#14161a"
+    CTRL_BG = "#f1f5f9" if is_light else "#1b1f26"
+    BORDER_OUT = "#cbd5e1" if is_light else "#262a31"
+    BORDER_IN = "#e2e8f0" if is_light else "#262a31"
+    TEXT = "#0f172a" if is_light else "#f3f4f6"
+    MUTED = "#475569" if is_light else "#8b949e"
+    DIM = "#64748b" if is_light else "#6e7681"
+    ACCENT = "#2563eb" if is_light else "#58a6ff"
+    CYAN = ACCENT
+    CTA_BG = "#0f172a" if is_light else "#f3f4f6"
+    CTA_FG = "#ffffff" if is_light else "#0e1014"
+    OK = "#16a34a" if is_light else "#3fb950"
+    WARN = "#d97706" if is_light else "#d29922"
+    BAD = "#dc2626" if is_light else "#f85149"
+    SWEET = TEXT
 
     class VramfitTkHud:
         def __init__(self) -> None:
@@ -247,9 +254,9 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
 
             r2 = tk.Frame(self.drawer, bg=DRAWER_BG)
             r2.pack(fill="x", pady=(0, 5))
-            self.btn_start = tk.Button(r2, text="▶ Run", command=lambda: self._start_bench(None), bg=ACCENT, fg=BG, relief="flat", padx=7)
+            self.btn_start = tk.Button(r2, text="▶ Run", command=lambda: self._start_bench(None), bg=CTA_BG, fg=CTA_FG, relief="flat", padx=7)
             self.btn_start.pack(side="left", padx=(0, 4))
-            self.btn_max = tk.Button(r2, text="⚡ Max Ctx", command=lambda: self._start_bench("Find Max"), bg="#0f2537", fg=CYAN, relief="flat", padx=6)
+            self.btn_max = tk.Button(r2, text="⚡ Max Ctx", command=lambda: self._start_bench("Find Max"), bg=CTRL_BG, fg=ACCENT, relief="flat", padx=6)
             self.btn_max.pack(side="left", padx=(0, 4))
             self.btn_stop = tk.Button(r2, text="■ Stop", command=self.ctrl.stop_bench, bg=BAD, fg="#ffffff", relief="flat", padx=7)
             self.report_var = tk.StringVar()
@@ -550,8 +557,8 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
                 pct = (gpu_snap.vram_used / gpu_snap.vram_total) * 100.0
                 used_short = f"{used_g:.1f}/{tot_g:.1f} GB"
                 self.lbl_vram.configure(text=f"{used_g:.2f} / {tot_g:.2f} GB")
-                col = BAD if pct >= 92 else (WARN if pct >= 78 else OK)
-                self.lbl_vram_pct.configure(text=f"{pct:.1f}%", fg=col)
+                col = BAD if pct >= 92 else (WARN if pct >= 85 else ACCENT)
+                self.lbl_vram_pct.configure(text=f"{pct:.1f}%", fg=BAD if pct >= 92 else (WARN if pct >= 85 else TEXT))
                 cw = max(self.vram_canvas.winfo_width(), 296)
                 self.vram_canvas.coords(self.vram_rect, 0, 1, int((pct / 100.0) * cw), 9)
                 self.vram_canvas.itemconfig(self.vram_rect, fill=col)

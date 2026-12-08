@@ -50,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--record-gif", default=None, help="Record a short animated HUD GIF and exit (GTK3 + Pillow).")
     p.add_argument("--expanded", action="store_true", help="Start with the results drawer expanded.")
     p.add_argument("--pill", action="store_true", help="Start collapsed in Micro-Pill mode.")
+    p.add_argument("--theme", choices=["dark", "light"], default=None, help="Override HUD theme (dark or light).")
     args = p.parse_args(argv)
 
     if args.install_desktop:
@@ -79,11 +80,12 @@ def main(argv: list[str] | None = None) -> int:
             record_gif_path=args.record_gif,
             force_expanded=args.expanded,
             force_pill=args.pill,
+            force_theme=args.theme,
         )
 
     from .hud_tk import run_tk_hud
 
-    return run_tk_hud(endpoint_url=args.url, gpu_selector=args.gpu)
+    return run_tk_hud(endpoint_url=args.url, gpu_selector=args.gpu, force_theme=args.theme)
 
 
 if __name__ == "__main__":

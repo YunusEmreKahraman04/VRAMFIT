@@ -12,13 +12,15 @@
 Stop trusting static VRAM calculators. `vramfit` measures **real runtime peak VRAM**, **AMD GTT / host RAM spillover**, **Ollama silent CPU layer splits**, **silent context clamping & prompt truncation**, **top VRAM-hogging processes**, **prefill speed**, and **token generation speed** across context lengths and KV-cache quantizations — using **Python 3.10+ stdlib only** (`0` external Python dependencies).
 
 <p align="center">
-  <img src="assets/hud.gif" alt="vramfit Obsidian Telemetry HUD — live oscilloscope sparkline, Compact Pill, Top VRAM Processes & VRAM unload on RX 7900 XT" width="350" />
-  <br />
-  <img src="assets/hud_pill.png" alt="vramfit Compact Pill mode with inline VRAM unload" width="320" />
+  <img src="assets/hud.gif" alt="vramfit Minimalist Pro HUD — live sparkline, Top VRAM Processes & VRAM unload on RX 7900 XT" width="350" />
+  &nbsp;&nbsp;
+  <img src="assets/hud_light.png" alt="vramfit Minimalist Pro HUD — Light Theme" width="350" />
+  <br /><br />
+  <img src="assets/hud_pill.png" alt="vramfit Compact Pill mode with inline VRAM unload" width="330" />
 </p>
 
 <p align="center">
-  <em>1:1 Opaque Obsidian Telemetry HUD &amp; Compact Pill (<a href="DESIGN_SYSTEM.md">DESIGN_SYSTEM.md</a>) — Linux GTK3 &amp; Windows/macOS Tkinter.</em>
+  <em>1:1 Minimalist Pro GUI — Dark &amp; Light themes (<code>◐</code> toggle) + Compact Pill (<a href="DESIGN_SYSTEM.md">DESIGN_SYSTEM.md</a>) — Linux GTK3 &amp; Windows/macOS Tkinter.</em>
 </p>
 
 ---

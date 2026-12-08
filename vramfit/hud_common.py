@@ -202,9 +202,25 @@ def format_mini_table(results: list[dict[str, Any]], sweet_spot: dict[str, Any] 
     return "\n".join(lines)
 
 
-def format_mini_table_pango(results: list[dict[str, Any]], sweet_spot: dict[str, Any] | None = None) -> str:
-    """Color-coded Pango markup table following the Stitch Obsidian Telemetry palette."""
-    lines = ["<span foreground='#64748b'>CTX     PEAK  PREFILL   GEN  STATUS</span>"]
+def format_mini_table_pango(
+    results: list[dict[str, Any]],
+    sweet_spot: dict[str, Any] | None = None,
+    theme: str = "dark",
+) -> str:
+    """Color-coded Pango markup table matching Stitch Minimalist Pro GUI (Dark & Light)."""
+    is_light = theme == "light"
+    c_hdr = "#64748b" if is_light else "#8b949e"
+    c_ctx = "#64748b" if is_light else "#8b949e"
+    c_pri = "#0f172a" if is_light else "#f3f4f6"
+    c_sec = "#64748b" if is_light else "#8b949e"
+    c_blue = "#2563eb" if is_light else "#58a6ff"
+    c_ok = "#16a34a" if is_light else "#3fb950"
+    c_warn = "#d97706" if is_light else "#d29922"
+    c_bad = "#dc2626" if is_light else "#f85149"
+    c_skip = "#94a3b8" if is_light else "#6e7681"
+    c_row_bg = "#f1f5f9" if is_light else "#1b1f26"
+
+    lines = [f"<span foreground='{c_hdr}'>CTX     PEAK  PREFILL   GEN  STATUS</span>"]
     for r in results:
         c = f"{int(r['context']):<6d}"
         pk_gb = (r["peak_vram_bytes"] / GIB) if r.get("peak_vram_bytes") else None
@@ -216,32 +232,37 @@ def format_mini_table_pango(results: list[dict[str, Any]], sweet_spot: dict[str,
 
         if is_sweet:
             lines.append(
-                f"<span foreground='#fbbf24'><b>{c}</b></span> "
-                f"<span foreground='#f8fafc'>{pk}</span>  "
-                f"<span foreground='#f8fafc'>{pf}</span> "
-                f"<span foreground='#00e5ff'><b>{gn}</b></span>  "
-                f"<span foreground='#fbbf24'><b>OK ★</b></span>"
+                f"<span background='{c_row_bg}'>"
+                f"<span foreground='{c_pri}'><b>{c}</b></span> "
+                f"<span foreground='{c_pri}'><b>{pk}</b></span>  "
+                f"<span foreground='{c_pri}'>{pf}</span> "
+                f"<span foreground='{c_blue}'><b>{gn}</b></span>  "
+                f"<span foreground='{c_ok}'><b>OK ★</b></span>"
+                f"</span>"
             )
         elif st == "OK":
             lines.append(
-                f"<span foreground='#cbd5e1'>{c} {pk}  {pf} {gn}</span>  "
-                f"<span foreground='#10b981'><b>OK</b></span>"
+                f"<span foreground='{c_ctx}'>{c}</span> "
+                f"<span foreground='{c_pri}'>{pk}</span>  "
+                f"<span foreground='{c_sec}'>{pf}</span> "
+                f"<span foreground='{c_pri}'>{gn}</span>  "
+                f"<span foreground='{c_ok}'><b>OK</b></span>"
             )
         elif st in ("SPILL", "CPU_SPLIT", "CAPPED", "TRUNCATED"):
             lines.append(
-                f"<span foreground='#cbd5e1'>{c}</span> "
-                f"<span foreground='#f59e0b'>{pk}</span>  "
-                f"<span foreground='#94a3b8'>{pf} {gn}</span>  "
-                f"<span foreground='#f59e0b'><b>{st}</b></span>"
+                f"<span foreground='{c_ctx}'>{c}</span> "
+                f"<span foreground='{c_pri}'>{pk}</span>  "
+                f"<span foreground='{c_sec}'>{pf} {gn}</span>  "
+                f"<span foreground='{c_warn}'><b>{st}</b></span>"
             )
         elif st == "SKIPPED":
-            lines.append(f"<span foreground='#475569'>{c} {pk}  {pf} {gn}  SKIPPED</span>")
+            lines.append(f"<span foreground='{c_skip}'>{c} {pk}  {pf} {gn}  SKIPPED</span>")
         else:
             lines.append(
-                f"<span foreground='#cbd5e1'>{c}</span> "
-                f"<span foreground='#ef4444'>{pk}</span>  "
-                f"<span foreground='#94a3b8'>{pf} {gn}</span>  "
-                f"<span foreground='#ef4444'><b>{st}</b></span>"
+                f"<span foreground='{c_ctx}'>{c}</span> "
+                f"<span foreground='{c_bad}'>{pk}</span>  "
+                f"<span foreground='{c_sec}'>{pf} {gn}</span>  "
+                f"<span foreground='{c_bad}'><b>{st}</b></span>"
             )
     return "\n".join(lines)
 
@@ -325,18 +346,24 @@ def format_vram_processes_text(procs: list[VramProcess]) -> str:
     return "\n".join(lines)
 
 
-def format_vram_processes_pango(procs: list[VramProcess]) -> str:
+def format_vram_processes_pango(procs: list[VramProcess], theme: str = "dark") -> str:
+    is_light = theme == "light"
+    c_muted = "#64748b" if is_light else "#6e7681"
+    c_name = "#0f172a" if is_light else "#f3f4f6"
+    c_blue = "#2563eb" if is_light else "#58a6ff"
+    c_sec = "#475569" if is_light else "#8b949e"
+    c_bad = "#dc2626" if is_light else "#f85149"
     if not procs:
-        return "<span foreground='#64748b'>No active GPU processes detected.</span>"
+        return f"<span foreground='{c_muted}'>No active GPU processes detected.</span>"
     lines = []
     for p in procs:
         safe_name = p.name[:19].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         pid_str = f"#{p.pid:<6d}" if p.pid > 0 else "ollama "
         mem_str = _fmt_proc_mem(p.vram_bytes).rjust(6)
-        mem_col = "#ef4444" if p.vram_bytes >= 8 * GIB else ("#22d3ee" if p.vram_bytes >= 1 * GIB else "#cbd5e1")
+        mem_col = c_bad if p.vram_bytes >= 12 * GIB else (c_blue if p.vram_bytes >= 1 * GIB else c_sec)
         lines.append(
-            f"<span foreground='#e2e8f0'>{safe_name:<19s}</span> "
-            f"<span foreground='#64748b'>{pid_str}</span> "
+            f"<span foreground='{c_name}'>{safe_name:<19s}</span> "
+            f"<span foreground='{c_muted}'>{pid_str}</span> "
             f"<span foreground='{mem_col}'><b>{mem_str}</b></span>"
         )
     return "\n".join(lines)

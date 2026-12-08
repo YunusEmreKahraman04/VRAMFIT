@@ -1,48 +1,31 @@
-# vramfit Design System — Obsidian Telemetry (1:1 Opaque Stitch Spec)
+# vramfit Design System — Minimalist Pro GUI (Dark & Light)
 
-> Generated with Google Stitch MCP (`projects/2425683143854883776` · design system `assets/f9aba33c98d3409b9533f3baef372645`) and implemented 1:1 in native GTK3 (`hud_gtk.py` + `hud_graphics.py`) and Tkinter (`hud_tk.py`).
+> Designed with Google Stitch MCP (`projects/2425683143854883776` · screens `4ddf0c01ece143638cd4dea04a6e0610` Dark & `86cb4e4a8bcc4725a5e9266db8bf9d2f` Light) and implemented 1:1 in native GTK3 (`hud_gtk.py` + `hud_graphics.py`) and Tkinter (`hud_tk.py`).
 
 ## Aesthetic Direction
-**Opaque Tactile Hardware Telemetry (Obsidian Instrument × GPU Oscilloscope)**
-- **100% opaque obsidian body (`#090d16`)** with a crisp `1px` outer contour (`#020409`) and `1px` inner hairline (`rgba(255, 255, 255, 0.10)`) — zero muddy wallpaper bleed-through, razor-sharp over both pure white documents and dark terminals.
-- Structure comes from subtle surface tier shifts (`#090d16` card → `#0d1320` active Ollama strip → `#060910` drawer → `#05080f` recessed wells) and `1px` horizontal/vertical hairlines.
+**Precision Minimalist Utility (Linear / GitHub Pro × Hardware Telemetry)**
+- **100% opaque, zero outer halo** — crisp `1px` border (`8px` radius card, `999px` Compact Pill) with zero translucent margin or muddy drop-shadow ring.
+- **Restrained single-tone precision palette** with live **Dark / Light theme toggle (`◐`)** — slate-blue (`#58A6FF`) in Dark and cobalt (`#2563EB`) in Light for the VRAM bar, live sparkline, and active accents, reserving amber and crimson strictly for warnings, spillover, and the 92% safety limit tick.
 - Monospace `tabular-nums` on every live numeric readout so updates never jitter.
 
-## Color Tokens
+## Color Tokens (Dark & Light)
 
-| Token | Value | Usage |
-|---|---|---|
-| `surface.obsidian` | `#090d16` | Main opaque HUD card & Compact Pill body |
-| `surface.ollama` | `#0d1320` | Active Ollama model status band |
-| `surface.drawer` | `#060910` | Recessed expandable benchmark & diagnostics drawer |
-| `surface.well` | `#05080f` | Inputs, dropdowns, oscilloscope sparkline well, Top VRAM Processes well |
-| `border.outer` | `#020409` | Outer crisp contrast contour |
-| `border.hairline` | `rgba(255, 255, 255, 0.08)` | Section & 3-column metric dividers |
-| `text.primary` | `#f8fafc` | Hero VRAM readout, primary metrics, active model name |
-| `text.secondary` | `#cbd5e1` | Hardware labels, table rows, input values |
-| `text.muted` | `#64748b` | Units (`GB`, `t/s`), micro-headers, idle icons |
-| `accent.cyan` | `#00e5ff` / `#22d3ee` | Primary `▶ Run` CTA, live `GEN` speed, oscilloscope trace, sensor readout, focus rings |
-| `semantic.emerald` | `#10b981` / `#34d399` | Live pulse dot, healthy VRAM %, `100% GPU`, `OK` status |
-| `semantic.gold` | `#fbbf24` / `#fcd34d` | `★ Sweet Spot` row and `OK ★` highlight |
-| `semantic.amber` | `#f59e0b` | Warning border pulse (`VRAM ≥ 90%`, `TEMP ≥ 83°C`), `SPILL` / `CPU_SPLIT` / `CAPPED` / `TRUNCATED` |
-| `semantic.crimson` | `#ef4444` / `#fb7185` | Critical border pulse (`SPILLOVER`, `VRAM ≥ 92%`, `TEMP ≥ 90°C`), 92% safety limit tick mark |
+| Token | Dark (`--theme dark`) | Light (`--theme light`) | Usage |
+|---|---|---|---|
+| `bg.panel` | `#14171C` | `#FFFFFF` | Main opaque HUD panel & Compact Pill |
+| `bg.canvas` | `#0E1014` | `#F8FAFC` | Recessed drawer & sparkline strip |
+| `bg.control` | `#1B1F26` | `#F1F5F9` | Sweet Spot pill, secondary controls, gauge track |
+| `bg.input` | `#14161A` | `#FFFFFF` | Endpoint input, dropdowns, Top VRAM Processes well |
+| `border.hairline` | `rgba(255, 255, 255, 0.08)` | `#E2E8F0` | Section dividers & 3-column metric hairlines |
+| `text.primary` | `#F3F4F6` | `#0F172A` | Hero VRAM figure, metrics, model names |
+| `text.secondary` | `#8B949E` | `#475569` | Sensors (`°C · W · %`), units, labels |
+| `text.muted` | `#6E7681` | `#64748B` | Ghost header icons, section micro-titles |
+| `accent.blue` | `#58A6FF` | `#2563EB` | Precision VRAM bar, live sparkline, active pin, Sweet Spot `GEN` |
+| `cta.primary` | `#F3F4F6` (fg `#0E1014`) | `#0F172A` (fg `#FFFFFF`) | High-contrast monochrome `▶ Run` button |
+| `semantic.ok` | `#3FB950` | `#16A34A` | Live status dot, `100% GPU`, `OK` / `OK ★` |
+| `semantic.warn` | `#D29922` | `#D97706` | `WARN`, `SPILL`, `CAPPED`, `TRUNCATED`, warning pulse |
+| `semantic.danger` | `#F85149` | `#DC2626` | 92% safety tick mark, `LIMIT` / `OOM`, critical pulse |
 
 ## Zero-Dependency Native Graphics (`vramfit/hud_graphics.py`)
-- **VRAM Gradient Gauge Bar:** Pure-Python RGBA renderer drawing the Stitch emerald → mint → amber → crimson bar with an overhanging `#fb7185` vertical **92% safety limit tick mark**.
-- **Live Oscilloscope Sparkline:** Smooth antialiased `#22d3ee` polyline with vertical `#00e5ff` translucent gradient fill and a glowing right-edge live dot (automatically shifts to amber/crimson during alerts).
-
-## Layout & Modes
-1. **Compact Pill (`▬` / `⤢`):** Single-row opaque capsule (`border-radius: 999px`) showing `● 13.1/20.0 GB · 62°C · 142W · qwen3:14b` + inline `[⏏]` Unload + `[⤢]` Expand.
-2. **Obsidian Telemetry Card (`330px` wide):**
-   - Ghost header (`● VRAMFIT` + dynamic alert chip when warning/critical + frameless micro-icons)
-   - Hardware + cyan thermal/power/util strip
-   - Hero VRAM readout + 1:1 gradient bar w/ 92% tick + oscilloscope sparkline + split `GTT · RAM` line
-   - Active Ollama model strip (`● model · 100% GPU · VRAM`) + idle countdown badge + `⏏` unload button
-   - 3-column hairline-divided telemetry strip (`PREFILL | GEN | PEAK`) + gold `★ Sweet Spot` row
-3. **Recessed Drawer (`#060910`):**
-   - Endpoint URL + refresh, multi-GPU selector, Model + local `GGUF` picker + Preset dropdown
-   - `▶ Run` + 1-click **`⚡ Max Ctx`** binary search + Report selector + `MD` copy
-   - **Optimal Launch Command** copy bar (`OLLAMA_CONTEXT_LENGTH=... ollama run ...` or `llama-server ...` + `⧉ Copy`)
-   - Color-coded monospace results table
-   - **Top VRAM Processes** panel (Linux AMD `/proc/<pid>/fdinfo` DRM + NVIDIA `nvidia-smi` + Docker Ollama merge)
-   - **Guardrails Footer:** `⏱ Auto-Unload (Off / 1m / 2m / 5m)` + `🔔 Spill Alerts (On / Off)`
+- **Single-Tone VRAM Bar:** Pure-Python RGBA renderer drawing the sleek `6px` precision blue bar with an overhanging `#F85149` / `#DC2626` **92% safety limit tick mark**.
+- **Live Sparkline Strip:** Smooth antialiased `#58A6FF` / `#2563EB` polyline with subtle `16%` vertical gradient fill and crisp live tip dot (shifts to amber/crimson during alerts).
