@@ -100,7 +100,14 @@ GPU: AMD Navi 31 [Radeon RX 7900 XT] (19.98 GB VRAM) | Backend: Ollama native (F
 
 ## Try It in 5 Seconds
 
-Zero external dependencies — run directly without cloning, install globally, or clone:
+Download ready-to-run installers from **[GitHub Releases (`v1.0.0`)](https://github.com/YunusEmreKahraman04/VRAMFIT/releases/latest)** — or run directly via `uvx` / `pipx` / Python:
+
+- **Windows (x64):** Download `vramfit-1.0.0-windows-x64.zip` → unzip & double-click **`vramfit-hud.exe`** (no Python required).
+- **Linux (Ubuntu / Debian):** Download `vramfit_1.0.0_all.deb` → `sudo apt install ./vramfit_1.0.0_all.deb` (adds `vramfit`, `vramfit-hud` & app menu icon).
+- **Linux (Arch / Fedora / Any):** Download `vramfit-1.0.0-linux-x64.tar.gz` → extract & run `./install.sh`.
+- **macOS (Apple Silicon):** Download `vramfit-1.0.0-macos-arm64.zip` → drag **`vramfit HUD.app`** to Applications.
+
+Zero external Python dependencies — or invoke directly from CLI:
 
 ```bash
 # Option A — Zero-install via uvx (instant probe + top VRAM processes)

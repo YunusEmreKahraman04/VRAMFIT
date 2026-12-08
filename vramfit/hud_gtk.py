@@ -12,7 +12,6 @@ from typing import Any
 
 from . import GIB
 from .hud_common import (
-    REPO_DIR,
     AlertStatus,
     build_recommended_command,
     clamp_position,
@@ -20,6 +19,7 @@ from .hud_common import (
     format_vram_processes_pango,
     list_json_reports,
     load_hud_config,
+    resolve_asset_path,
     save_hud_config,
     short_gpu_name,
 )
@@ -477,8 +477,8 @@ def run_gtk_hud(
             self.set_resizable(False)
             self.set_keep_above(self.pinned)
             self.set_app_paintable(True)
-            logo_file = REPO_DIR / "assets" / "logo.png"
-            if logo_file.is_file():
+            logo_file = resolve_asset_path("logo.png")
+            if logo_file is not None:
                 try:
                     self.set_icon_from_file(str(logo_file))
                 except GLib.Error as exc:

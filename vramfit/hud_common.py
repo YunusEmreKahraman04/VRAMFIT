@@ -28,6 +28,34 @@ CONFIG_PATH = Path.home() / ".config" / "vramfit" / "hud.json"
 SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
 
 
+def resolve_asset_path(filename: str) -> Path | None:
+    """Resolve an asset file across source clones, PyInstaller bundles, and Linux system installs."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / filename)
+    candidates.append(REPO_DIR / "assets" / filename)
+    candidates.append(Path("/usr/share/vramfit/assets") / filename)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def resolve_cli_invocation() -> list[str]:
+    """Return the argv prefix to launch vramfit CLI from both normal Python and frozen PyInstaller binaries."""
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        exe_name = "vramfit.exe" if platform.system() == "Windows" else "vramfit"
+        sibling = exe_dir / exe_name
+        if sibling.is_file():
+            return [str(sibling)]
+        found = shutil.which(exe_name)
+        if found:
+            return [found]
+    return [sys.executable, "-u", "-m", "vramfit.cli"]
+
+
 def default_reports_dir() -> Path:
     """Return a guaranteed user-writable directory for HUD-generated benchmark reports."""
     if platform.system() == "Windows":
@@ -281,10 +309,7 @@ def build_bench_cmd(
     target_dir.mkdir(parents=True, exist_ok=True)
     out_path = target_dir / f"hud_{safe_model}_{time.strftime('%Y%m%d_%H%M%S')}.json"
     cmd = [
-        sys.executable,
-        "-u",
-        "-m",
-        "vramfit.cli",
+        *resolve_cli_invocation(),
         "--jsonl-events",
         "--json",
         str(out_path),
@@ -519,9 +544,9 @@ def send_desktop_notification(title: str, body: str, urgency: str = "normal") ->
     if not notify_bin:
         return False
     urg = urgency if urgency in ("low", "normal", "critical") else "normal"
-    icon_path = REPO_DIR / "assets" / "logo.png"
+    icon_path = resolve_asset_path("logo.png")
     cmd = [notify_bin, "-u", urg, "-a", "vramfit"]
-    if icon_path.is_file():
+    if icon_path is not None:
         cmd.extend(["-i", str(icon_path)])
     cmd.extend([title, body])
     try:

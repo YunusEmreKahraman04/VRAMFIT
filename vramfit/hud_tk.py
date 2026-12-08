@@ -17,6 +17,7 @@ from .hud_common import (
     list_json_reports,
     load_hud_config,
     render_sparkline,
+    resolve_asset_path,
     save_hud_config,
     short_gpu_name,
 )
@@ -87,6 +88,12 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None, force_theme: str | N
 
             self.root = tk.Tk()
             self.root.title("vramfit HUD")
+            ico = resolve_asset_path("logo.ico")
+            if ico is not None:
+                try:
+                    self.root.iconbitmap(default=str(ico))
+                except tk.TclError:
+                    pass
             self.root.overrideredirect(True)
             self.root.attributes("-topmost", self.pinned)
             self.root.configure(bg=BORDER_OUT)
