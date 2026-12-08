@@ -14,16 +14,30 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from vramfit import GIB, MIB  # noqa: E402
 from vramfit.backends import is_local_url, pick_free_port  # noqa: E402
-from vramfit.hardware import GpuDevice, parse_nvidia_smi_csv_line, read_amd_sysfs_dir, select_gpu  # noqa: E402
+from vramfit.hardware import (  # noqa: E402
+    GpuDevice,
+    GpuSnapshot,
+    VramProcess,
+    merge_ollama_vram_processes,
+    parse_drm_fdinfo_vram,
+    parse_nvidia_compute_apps,
+    parse_nvidia_smi_csv_line,
+    read_amd_sysfs_dir,
+    select_gpu,
+)
 from vramfit.hud_common import (  # noqa: E402
+    AlertEvaluator,
+    IdleUnloadTracker,
     build_bench_cmd,
     build_bench_env,
+    build_recommended_command,
     clamp_position,
     default_reports_dir,
     format_mini_table,
     render_sparkline,
 )
 from vramfit.hud_controller import HudController  # noqa: E402
+from vramfit.hud_graphics import render_sparkline_rgba, render_vram_bar_rgba  # noqa: E402
 from vramfit.runner import BenchResult, aggregate_step_runs  # noqa: E402
 
 
@@ -205,6 +219,89 @@ class TestHudCommonAndAggregation(unittest.TestCase):
         snap = ctrl.snapshot()
         self.assertEqual(snap.run_state, "idle")
         ctrl.shutdown()
+
+    def test_vram_process_parsers_and_ollama_merge(self) -> None:
+        fdinfo = "pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t42\ndrm-memory-vram:\t512000 KiB\n"
+        cid, vram_b = parse_drm_fdinfo_vram(fdinfo)
+        self.assertEqual(cid, "42")
+        self.assertEqual(vram_b, 512000 * 1024)
+
+        nv_out = "1234, /usr/bin/python3, 4096\n5678, C:\\Program Files\\llama\\server.exe, 2048\n1234, /usr/bin/python3, 512\n"
+        nv_procs = parse_nvidia_compute_apps(nv_out)
+        self.assertEqual(len(nv_procs), 2)
+        self.assertEqual(nv_procs[0].pid, 1234)
+        self.assertEqual(nv_procs[0].name, "python3")
+        self.assertEqual(nv_procs[0].vram_bytes, 4608 * MIB)
+        self.assertEqual(nv_procs[1].name, "server.exe")
+
+        # Dockerized Ollama missing from /proc gets merged cleanly
+        base = [VramProcess(pid=100, name="gnome-shell", vram_bytes=400 * MIB)]
+        merged = merge_ollama_vram_processes(base, [{"name": "qwen3:14b", "size_vram_bytes": 11 * GIB}], limit=5)
+        self.assertEqual(merged[0].source, "ollama")
+        self.assertIn("qwen3:14b", merged[0].name)
+
+    def test_alert_evaluator_spillover_vram_and_thermal(self) -> None:
+        ev = AlertEvaluator(notify_cooldown_sec=60.0)
+        # Idle baseline
+        st0, n0 = ev.evaluate(GpuSnapshot(vram_total=20 * GIB, vram_used=2 * GIB, gtt_used=200 * MIB, temp_c=40.0), now=10.0)
+        self.assertEqual(st0.level, "ok")
+        self.assertFalse(n0)
+
+        # VRAM 91% -> warn + notify
+        st1, n1 = ev.evaluate(GpuSnapshot(vram_total=20 * GIB, vram_used=int(18.2 * GIB), gtt_used=220 * MIB, temp_c=65.0), now=20.0)
+        self.assertEqual(st1.level, "warn")
+        self.assertTrue(n1)
+
+        # Sudden AMD GTT spillover spike -> crit + immediate escalation notify
+        st2, n2 = ev.evaluate(GpuSnapshot(vram_total=20 * GIB, vram_used=17 * GIB, gtt_used=int(1.2 * GIB), temp_c=70.0), now=25.0)
+        self.assertEqual(st2.level, "crit")
+        self.assertEqual(st2.badge, "SPILLOVER")
+        self.assertTrue(n2)
+
+        # Repeated tick within cooldown does not spam notify
+        st3, n3 = ev.evaluate(GpuSnapshot(vram_total=20 * GIB, vram_used=17 * GIB, gtt_used=int(1.2 * GIB), temp_c=70.0), now=30.0)
+        self.assertEqual(st3.level, "crit")
+        self.assertFalse(n3)
+
+    def test_idle_unload_tracker_and_recommended_command(self) -> None:
+        tr = IdleUnloadTracker(enabled=True, timeout_sec=120, util_threshold_pct=5.0)
+        # Active GPU resets timer
+        fire, rem = tr.update(now=100.0, has_loaded_models=True, gpu_util_pct=42.0)
+        self.assertFalse(fire)
+        self.assertIsNone(rem)
+
+        # Idle starts counting down
+        fire1, rem1 = tr.update(now=110.0, has_loaded_models=True, gpu_util_pct=1.0)
+        self.assertFalse(fire1)
+        self.assertEqual(rem1, 120)
+
+        fire2, rem2 = tr.update(now=170.0, has_loaded_models=True, gpu_util_pct=2.0)
+        self.assertFalse(fire2)
+        self.assertEqual(rem2, 60)
+
+        # Reaches 120s -> triggers unload once
+        fire3, rem3 = tr.update(now=231.0, has_loaded_models=True, gpu_util_pct=0.0)
+        self.assertTrue(fire3)
+        self.assertEqual(rem3, 0)
+
+        # Optimal command generation for Ollama & GGUF
+        ol_cmd = build_recommended_command({"mode": "external", "model": "qwen3:14b", "sweet_spot": {"context": 16384}})
+        self.assertEqual(ol_cmd, "OLLAMA_CONTEXT_LENGTH=16384 ollama run qwen3:14b")
+        gguf_cmd = build_recommended_command(
+            {"mode": "managed", "model": "gemma-4-12b.gguf", "sweet_spot": {"context": 32768, "kv_k": "q8_0", "kv_v": "q8_0"}}
+        )
+        assert gguf_cmd is not None
+        self.assertIn("llama-server", gguf_cmd)
+        self.assertIn("-c 32768", gguf_cmd)
+        self.assertIn("-ctk q8_0", gguf_cmd)
+
+    def test_pure_python_stitch_rgba_renderers(self) -> None:
+        bar = render_vram_bar_rgba(300, 12, 57.3)
+        self.assertEqual(len(bar), 300 * 12 * 4)
+        spark = render_sparkline_rgba(300, 26, [12.0, 25.0, 57.3, 62.0], alert_level="ok")
+        self.assertEqual(len(spark), 300 * 26 * 4)
+        spark_crit = render_sparkline_rgba(300, 26, [85.0, 94.0], alert_level="crit")
+        self.assertEqual(len(spark_crit), 300 * 26 * 4)
 
 
 if __name__ == "__main__":

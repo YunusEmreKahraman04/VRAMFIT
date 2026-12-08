@@ -67,6 +67,14 @@ class RamSnapshot:
 
 
 @dataclass
+class VramProcess:
+    pid: int
+    name: str
+    vram_bytes: int
+    source: str = "drm"  # "drm" | "nvidia" | "ollama"
+
+
+@dataclass
 class MemoryPeak:
     start_vram: int | None = None
     peak_vram: int | None = None
@@ -410,6 +418,162 @@ def auto_contexts_for_gpu(gpu: GpuDevice | None) -> list[int]:
     if vram_gb < 15.5:
         return [4096, 8192, 16384, 32768]
     return [4096, 8192, 16384, 32768, 65536]
+
+
+def parse_drm_fdinfo_vram(text: str) -> tuple[str | None, int]:
+    """Parse Linux DRM fdinfo text for (drm-client-id, vram_bytes)."""
+    client_id: str | None = None
+    vram_bytes = 0
+    unit_mult = {"b": 1, "kib": 1024, "kb": 1024, "mib": MIB, "mb": MIB, "gib": GIB, "gb": GIB}
+    for line in text.splitlines():
+        if line.startswith("drm-client-id:"):
+            client_id = line.split(":", 1)[1].strip() or None
+        elif line.startswith("drm-memory-vram:"):
+            parts = line.split(":", 1)[1].strip().split()
+            if not parts:
+                continue
+            try:
+                val = float(parts[0])
+            except ValueError:
+                continue
+            unit = parts[1].lower() if len(parts) > 1 else "kib"
+            vram_bytes = max(vram_bytes, int(val * unit_mult.get(unit, 1024)))
+    return client_id, vram_bytes
+
+
+def parse_nvidia_compute_apps(stdout: str) -> list[VramProcess]:
+    """Parse `nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv,noheader,nounits`."""
+    by_pid: dict[int, VramProcess] = {}
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        used_mib = _parse_optional_float(parts[2])
+        if used_mib is None or used_mib <= 0:
+            continue
+        raw_name = parts[1].replace("\\", "/")
+        name = Path(raw_name).name or raw_name or f"pid:{pid}"
+        vram_b = int(used_mib * MIB)
+        if pid in by_pid:
+            by_pid[pid].vram_bytes += vram_b
+        else:
+            by_pid[pid] = VramProcess(pid=pid, name=name, vram_bytes=vram_b, source="nvidia")
+    return sorted(by_pid.values(), key=lambda p: p.vram_bytes, reverse=True)
+
+
+def _list_linux_drm_vram_processes(limit: int = 5) -> list[VramProcess]:
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    clients: dict[tuple[int, str], int] = {}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+
+    for pdir in entries:
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        fdinfo_dir = pdir / "fdinfo"
+        try:
+            fd_files = list(fdinfo_dir.iterdir())
+        except OSError:
+            continue
+        for fdf in fd_files:
+            try:
+                text = fdf.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "drm-memory-vram:" not in text:
+                continue
+            cid, vram_b = parse_drm_fdinfo_vram(text)
+            if vram_b <= 0:
+                continue
+            key = (pid, cid if cid is not None else fdf.name)
+            prev = clients.get(key, 0)
+            if vram_b > prev:
+                clients[key] = vram_b
+
+    by_pid: dict[int, int] = {}
+    for (pid, _cid), vram_b in clients.items():
+        by_pid[pid] = by_pid.get(pid, 0) + vram_b
+
+    procs: list[VramProcess] = []
+    for pid, vram_b in sorted(by_pid.items(), key=lambda kv: kv[1], reverse=True)[: max(limit, 1)]:
+        name = f"pid:{pid}"
+        try:
+            comm = (proc_root / str(pid) / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+            if comm:
+                name = comm
+        except OSError:
+            pass
+        procs.append(VramProcess(pid=pid, name=name, vram_bytes=vram_b, source="drm"))
+    return procs
+
+
+def _list_nvidia_vram_processes(gpu_index: int | None = None, limit: int = 5) -> list[VramProcess]:
+    if not shutil.which("nvidia-smi"):
+        return []
+    cmd = ["nvidia-smi"]
+    if gpu_index is not None:
+        cmd.extend(["-i", str(gpu_index)])
+    cmd.extend(["--query-compute-apps=pid,process_name,used_gpu_memory", "--format=csv,noheader,nounits"])
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+            **subprocess_no_window_kwargs(),
+        )
+        if proc.returncode != 0:
+            return []
+        return parse_nvidia_compute_apps(proc.stdout)[: max(limit, 1)]
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("nvidia-smi compute-apps query failed: %s", exc)
+        return []
+
+
+def list_vram_processes(gpu: GpuDevice | None = None, limit: int = 5) -> list[VramProcess]:
+    """Return top GPU VRAM-consuming processes with zero external dependencies."""
+    if gpu is not None and gpu.vendor == "nvidia":
+        return _list_nvidia_vram_processes(gpu.nvidia_index, limit=limit)
+    if platform.system() == "Linux":
+        return _list_linux_drm_vram_processes(limit=limit)
+    if shutil.which("nvidia-smi"):
+        return _list_nvidia_vram_processes(None, limit=limit)
+    return []
+
+
+def merge_ollama_vram_processes(
+    procs: list[VramProcess],
+    loaded_models: list[dict[str, Any]],
+    limit: int = 5,
+) -> list[VramProcess]:
+    """Merge Ollama /api/ps VRAM into the process list when Docker/root hides ollama's /proc fdinfo."""
+    merged = list(procs)
+    if loaded_models:
+        ollama_vram = sum(int(m.get("size_vram_bytes") or 0) for m in loaded_models)
+        has_ollama_proc = any(
+            "ollama" in p.name.lower() and p.vram_bytes >= max(256 * MIB, int(ollama_vram * 0.5))
+            for p in merged
+        )
+        if ollama_vram > 0 and not has_ollama_proc:
+            first_name = str(loaded_models[0].get("name") or "model")
+            extra = f"+{len(loaded_models) - 1}" if len(loaded_models) > 1 else ""
+            label = f"ollama ({first_name}{extra})"
+            merged.append(VramProcess(pid=0, name=label, vram_bytes=ollama_vram, source="ollama"))
+    merged.sort(key=lambda p: p.vram_bytes, reverse=True)
+    return merged[: max(limit, 1)]
 
 
 class MemorySampler:

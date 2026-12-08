@@ -33,7 +33,15 @@ from . import (
     __version__,
 )
 from .backends import detect_endpoint_model_name, is_local_url
-from .hardware import GpuDevice, RamSnapshot, auto_contexts_for_gpu, discover_gpus, read_ram_snapshot, select_gpu
+from .hardware import (
+    GpuDevice,
+    RamSnapshot,
+    auto_contexts_for_gpu,
+    discover_gpus,
+    list_vram_processes,
+    read_ram_snapshot,
+    select_gpu,
+)
 from .reports import (
     fmt_gb,
     fmt_tps,
@@ -224,6 +232,11 @@ def main(argv: list[str] | None = None) -> int:
                     f"VRAM: {vram_u} / {fmt_gb(g.vram_total)} | GTT: {gtt_u}{mark}"
                 )
         print(f"Recommended default contexts: {auto_contexts_for_gpu(gpu)}")
+        procs = list_vram_processes(gpu, limit=5)
+        if procs:
+            print("Top VRAM Processes:")
+            for proc in procs:
+                print(f"  PID {proc.pid:<7d} | {proc.name:<22s} | {fmt_gb(proc.vram_bytes)}")
         return 0
 
     if not args.model and not args.url:

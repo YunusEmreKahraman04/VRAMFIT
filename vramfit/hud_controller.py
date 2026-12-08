@@ -13,8 +13,28 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .backends import http_json_get, query_ollama_ps, unload_ollama_model
-from .hardware import GpuDevice, GpuSnapshot, RamSnapshot, discover_gpus, read_ram_snapshot, select_gpu, subprocess_no_window_kwargs
-from .hud_common import build_bench_cmd, build_bench_env, format_mini_table, stop_subprocess_safely
+from .hardware import (
+    GpuDevice,
+    GpuSnapshot,
+    RamSnapshot,
+    VramProcess,
+    discover_gpus,
+    list_vram_processes,
+    merge_ollama_vram_processes,
+    read_ram_snapshot,
+    select_gpu,
+    subprocess_no_window_kwargs,
+)
+from .hud_common import (
+    AlertEvaluator,
+    AlertStatus,
+    IdleUnloadTracker,
+    build_bench_cmd,
+    build_bench_env,
+    format_mini_table,
+    send_desktop_notification,
+    stop_subprocess_safely,
+)
 from .reports import fmt_gb, fmt_tps
 
 logger = logging.getLogger(__name__)
@@ -26,15 +46,29 @@ class HudState:
     gpu_snap: GpuSnapshot | None
     ram_snap: RamSnapshot | None
     loaded_models: list[dict[str, Any]] = field(default_factory=list)
+    top_processes: list[VramProcess] = field(default_factory=list)
+    alert: AlertStatus = field(default_factory=AlertStatus)
+    auto_unload_enabled: bool = False
+    auto_unload_sec: int = 120
+    idle_remaining_sec: int | None = None
+    notify_enabled: bool = True
     run_state: str = "idle"  # "idle" | "running" | "error"
     current_step: str = ""
     latest_metric: dict[str, str] = field(default_factory=dict)
 
 
 class HudController:
-    """Owns all background threads (GPU/RAM telemetry, Ollama /api/ps, benchmark process)."""
+    """Owns all background threads (GPU/RAM telemetry, Ollama /api/ps, Top Processes, Idle Auto-Unload, benchmark)."""
 
-    def __init__(self, endpoint_url: str, gpu_selector: str | None = None, start_threads: bool = True) -> None:
+    def __init__(
+        self,
+        endpoint_url: str,
+        gpu_selector: str | None = None,
+        start_threads: bool = True,
+        auto_unload_enabled: bool = False,
+        auto_unload_sec: int = 120,
+        notify_enabled: bool = True,
+    ) -> None:
         self.endpoint_url = endpoint_url.rstrip("/")
         self.gpus: list[GpuDevice] = discover_gpus()
         self.gpu: GpuDevice | None = select_gpu(self.gpus, gpu_selector)
@@ -44,6 +78,15 @@ class HudController:
         self._gpu_snap: GpuSnapshot | None = self.gpu.read() if self.gpu else None
         self._ram_snap: RamSnapshot | None = read_ram_snapshot()
         self._loaded_models: list[dict[str, Any]] = []
+        self._raw_processes: list[VramProcess] = []
+        self._top_processes: list[VramProcess] = []
+        self._procs_poll_active: bool = True
+        self._alert: AlertStatus = AlertStatus()
+        self._alert_eval = AlertEvaluator()
+        self._notify_enabled: bool = notify_enabled
+        self._idle_tracker = IdleUnloadTracker(enabled=auto_unload_enabled, timeout_sec=auto_unload_sec)
+        self._idle_remaining_sec: int | None = None
+        self._auto_unloading: bool = False
         self._run_state: str = "idle"
         self._current_step: str = ""
         self._latest_metric: dict[str, str] = {}
@@ -52,6 +95,7 @@ class HudController:
         if start_threads:
             threading.Thread(target=self._telemetry_loop, daemon=True).start()
             threading.Thread(target=self._ollama_ps_loop, daemon=True).start()
+            threading.Thread(target=self._processes_loop, daemon=True).start()
 
     def set_endpoint_url(self, url: str) -> str:
         clean = url.strip().rstrip("/")
@@ -69,8 +113,23 @@ class HudController:
                 with self._lock:
                     self.gpu = g
                     self._gpu_snap = snap
+                    self._alert_eval = AlertEvaluator()
                 return g
         return self.gpu
+
+    def set_processes_polling(self, active: bool) -> None:
+        with self._lock:
+            self._procs_poll_active = active
+
+    def set_notify_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self._notify_enabled = bool(enabled)
+
+    def set_auto_unload(self, enabled: bool, timeout_sec: int | None = None) -> None:
+        with self._lock:
+            self._idle_tracker.configure(enabled=bool(enabled), timeout_sec=timeout_sec)
+            if not enabled:
+                self._idle_remaining_sec = None
 
     def snapshot(self) -> HudState:
         with self._lock:
@@ -79,6 +138,12 @@ class HudController:
                 gpu_snap=self._gpu_snap,
                 ram_snap=self._ram_snap,
                 loaded_models=list(self._loaded_models),
+                top_processes=list(self._top_processes),
+                alert=self._alert,
+                auto_unload_enabled=self._idle_tracker.enabled,
+                auto_unload_sec=self._idle_tracker.timeout_sec,
+                idle_remaining_sec=self._idle_remaining_sec,
+                notify_enabled=self._notify_enabled,
                 run_state=self._run_state,
                 current_step=self._current_step,
                 latest_metric=dict(self._latest_metric),
@@ -91,10 +156,69 @@ class HudController:
             interval = 1.0 if (gpu and gpu.vendor == "nvidia") else 0.5
             g_snap = gpu.read() if gpu else None
             r_snap = read_ram_snapshot()
+
+            trigger_notify: tuple[str, str, str] | None = None
+            trigger_auto_unload = False
+            now = time.monotonic()
+
             with self._lock:
                 self._gpu_snap = g_snap
                 self._ram_snap = r_snap
+                alert, should_notify = self._alert_eval.evaluate(g_snap, now=now)
+                self._alert = alert
+                if should_notify and self._notify_enabled and alert.level in ("warn", "crit"):
+                    urg = "critical" if alert.level == "crit" else "normal"
+                    trigger_notify = (f"vramfit · {alert.badge}", alert.detail, urg)
+
+                has_models = bool(self._loaded_models)
+                is_bench = self._proc is not None and self._proc.poll() is None
+                gpu_util = g_snap.gpu_util_pct if g_snap is not None else None
+                should_unload, rem_sec = self._idle_tracker.update(
+                    now=now,
+                    has_loaded_models=has_models,
+                    gpu_util_pct=gpu_util,
+                    is_benchmark_running=is_bench,
+                )
+                self._idle_remaining_sec = rem_sec
+                if should_unload and not self._auto_unloading:
+                    self._auto_unloading = True
+                    trigger_auto_unload = True
+
+            if trigger_notify is not None:
+                send_desktop_notification(*trigger_notify)
+
+            if trigger_auto_unload:
+                self._run_idle_auto_unload()
+
             time.sleep(interval)
+
+    def _run_idle_auto_unload(self) -> None:
+        with self._lock:
+            url = self.endpoint_url
+            names = [str(m["name"]) for m in self._loaded_models if m.get("name")]
+            notify = self._notify_enabled
+            mins = max(1, round(self._idle_tracker.timeout_sec / 60.0))
+
+        def worker() -> None:
+            try:
+                for name in names:
+                    unload_ollama_model(url, name)
+                time.sleep(0.35)
+                models = query_ollama_ps(url, timeout=2.0)
+                with self._lock:
+                    self._loaded_models = models
+                    self._top_processes = merge_ollama_vram_processes(self._raw_processes, models, limit=5)
+                if notify and names:
+                    send_desktop_notification(
+                        "vramfit · Idle Auto-Unload",
+                        f"Freed VRAM by unloading {', '.join(names)} after {mins}m idle.",
+                        urgency="low",
+                    )
+            finally:
+                with self._lock:
+                    self._auto_unloading = False
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _ollama_ps_loop(self) -> None:
         while self._alive:
@@ -103,7 +227,33 @@ class HudController:
             models = query_ollama_ps(url, timeout=2.0)
             with self._lock:
                 self._loaded_models = models
+                self._top_processes = merge_ollama_vram_processes(self._raw_processes, models, limit=5)
             time.sleep(2.0)
+
+    def _processes_loop(self) -> None:
+        first_run = True
+        while self._alive:
+            with self._lock:
+                active = self._procs_poll_active or first_run
+                gpu = self.gpu
+            if active:
+                first_run = False
+                procs = list_vram_processes(gpu, limit=5)
+                with self._lock:
+                    self._raw_processes = procs
+                    self._top_processes = merge_ollama_vram_processes(procs, self._loaded_models, limit=5)
+            time.sleep(3.0)
+
+    def refresh_processes_now_async(self) -> None:
+        def worker() -> None:
+            with self._lock:
+                gpu = self.gpu
+            procs = list_vram_processes(gpu, limit=5)
+            with self._lock:
+                self._raw_processes = procs
+                self._top_processes = merge_ollama_vram_processes(procs, self._loaded_models, limit=5)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def refresh_models_async(self, on_done: Callable[[list[str]], None]) -> None:
         def worker() -> None:
@@ -134,6 +284,7 @@ class HudController:
             models = query_ollama_ps(url, timeout=2.0)
             with self._lock:
                 self._loaded_models = models
+                self._top_processes = merge_ollama_vram_processes(self._raw_processes, models, limit=5)
             on_done(models)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -149,6 +300,8 @@ class HudController:
         preset: str,
         on_table: Callable[[str], None],
         on_finish: Callable[[int, Path], None],
+        gguf_path: str | None = None,
+        on_rows: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> bool:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
@@ -156,7 +309,7 @@ class HudController:
             url = self.endpoint_url
             gpu_id = self.gpu.id if self.gpu else None
 
-        cmd, out_path = build_bench_cmd(url, model, preset, gpu_id)
+        cmd, out_path = build_bench_cmd(url, model, preset, gpu_id, gguf_path=gguf_path)
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -198,7 +351,10 @@ class HudController:
                             "gen": fmt_tps(r.get("gen_tps")),
                             "peak": fmt_gb(r.get("peak_vram_bytes")),
                         }
-                    on_table(format_mini_table(live_rows))
+                    if on_rows is not None:
+                        on_rows(list(live_rows))
+                    else:
+                        on_table(format_mini_table(live_rows))
 
             rc = proc.wait()
             with self._lock:

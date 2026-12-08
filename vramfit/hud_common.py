@@ -7,15 +7,19 @@ import logging
 import os
 import platform
 import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import GIB
+from . import GIB, MIB
+from .hardware import GpuSnapshot, VramProcess
 
 logger = logging.getLogger(__name__)
 
@@ -248,8 +252,10 @@ def build_bench_cmd(
     preset: str,
     gpu_id: str | None,
     out_dir: Path | None = None,
+    gguf_path: str | None = None,
 ) -> tuple[list[str], Path]:
-    safe_model = re.sub(r"[^a-zA-Z0-9._-]+", "_", model).strip("_") or "model"
+    label_src = Path(gguf_path).stem if gguf_path else model
+    safe_model = re.sub(r"[^a-zA-Z0-9._-]+", "_", label_src).strip("_") or "model"
     target_dir = out_dir if out_dir is not None else default_reports_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
     out_path = target_dir / f"hud_{safe_model}_{time.strftime('%Y%m%d_%H%M%S')}.json"
@@ -258,26 +264,245 @@ def build_bench_cmd(
         "-u",
         "-m",
         "vramfit.cli",
-        "--url",
-        endpoint_url,
-        "--model-name",
-        model,
         "--jsonl-events",
         "--json",
         str(out_path),
     ]
-    if preset == "Find Max":
+    if gguf_path:
+        cmd.extend(["--model", gguf_path])
+    else:
+        cmd.extend(["--url", endpoint_url, "--model-name", model])
+    if preset == "Find Max" and not gguf_path:
         cmd.extend(["--find-max", "--min-ctx", "4096", "--max-ctx", "65536", "--ctx-step", "2048"])
     else:
         ctx_map = {
             "2K–16K": "2048,4096,8192,16384",
             "4K–32K": "4096,8192,16384,32768",
             "32K–64K": "32768,40960,49152,65536",
+            "Find Max": "4096,8192,16384,32768,49152",
         }
         cmd.extend(["--ctx", ctx_map.get(preset, "4096,8192,16384,32768")])
     if gpu_id:
         cmd.extend(["--gpu", gpu_id])
     return cmd, out_path
+
+
+def build_recommended_command(report: dict[str, Any] | None) -> str | None:
+    """Build a ready-to-paste launch command from a report's sweet_spot or max_safe entry."""
+    if not report:
+        return None
+    target = report.get("sweet_spot") or report.get("max_safe")
+    if not isinstance(target, dict):
+        ok_rows = [r for r in (report.get("results") or []) if isinstance(r, dict) and r.get("status") == "OK"]
+        if not ok_rows:
+            return None
+        target = ok_rows[-1]
+    ctx = int(target.get("context") or 0)
+    if ctx <= 0:
+        return None
+    model = str(report.get("model") or "model")
+    mode = str(report.get("mode") or "external")
+    if mode == "managed" or model.lower().endswith(".gguf"):
+        kv_k = str(target.get("kv_k") or "f16")
+        kv_v = str(target.get("kv_v") or kv_k)
+        return f"llama-server -m {shlex.quote(model)} -c {ctx} -np 1 -ngl 99 -ctk {kv_k} -ctv {kv_v} -fa on"
+    return f"OLLAMA_CONTEXT_LENGTH={ctx} ollama run {shlex.quote(model)}"
+
+
+def _fmt_proc_mem(vram_bytes: int) -> str:
+    if vram_bytes >= GIB:
+        return f"{vram_bytes / GIB:.2f}G"
+    return f"{vram_bytes / MIB:.0f}M"
+
+
+def format_vram_processes_text(procs: list[VramProcess]) -> str:
+    if not procs:
+        return "No active GPU processes detected."
+    lines = []
+    for p in procs:
+        pid_part = f"PID {p.pid:<6d}" if p.pid > 0 else "docker    "
+        lines.append(f"{p.name[:20]:<20s} {pid_part} {_fmt_proc_mem(p.vram_bytes):>6s}")
+    return "\n".join(lines)
+
+
+def format_vram_processes_pango(procs: list[VramProcess]) -> str:
+    if not procs:
+        return "<span foreground='#64748b'>No active GPU processes detected.</span>"
+    lines = []
+    for p in procs:
+        safe_name = p.name[:19].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        pid_str = f"#{p.pid:<6d}" if p.pid > 0 else "ollama "
+        mem_str = _fmt_proc_mem(p.vram_bytes).rjust(6)
+        mem_col = "#ef4444" if p.vram_bytes >= 8 * GIB else ("#22d3ee" if p.vram_bytes >= 1 * GIB else "#cbd5e1")
+        lines.append(
+            f"<span foreground='#e2e8f0'>{safe_name:<19s}</span> "
+            f"<span foreground='#64748b'>{pid_str}</span> "
+            f"<span foreground='{mem_col}'><b>{mem_str}</b></span>"
+        )
+    return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class AlertStatus:
+    level: str = "ok"  # "ok" | "warn" | "crit"
+    badge: str = ""
+    detail: str = ""
+
+
+class AlertEvaluator:
+    """Tracks live VRAM/GTT spillover & thermal alerts with baseline tracking and notification hysteresis."""
+
+    def __init__(
+        self,
+        vram_warn_pct: float = 90.0,
+        vram_crit_pct: float = 92.0,
+        gtt_spike_bytes: int = 512 * MIB,
+        temp_warn_c: float = 83.0,
+        temp_crit_c: float = 90.0,
+        notify_cooldown_sec: float = 60.0,
+    ) -> None:
+        self.vram_warn_pct = vram_warn_pct
+        self.vram_crit_pct = vram_crit_pct
+        self.gtt_spike_bytes = gtt_spike_bytes
+        self.temp_warn_c = temp_warn_c
+        self.temp_crit_c = temp_crit_c
+        self.notify_cooldown_sec = notify_cooldown_sec
+        self._gtt_baseline: int | None = None
+        self._last_notify_ts: float | None = None
+        self._last_notified_badge: str = ""
+        self._ok_since_ts: float | None = None
+
+    def evaluate(self, snap: GpuSnapshot | None, now: float | None = None) -> tuple[AlertStatus, bool]:
+        """Return (AlertStatus, should_send_desktop_notification)."""
+        ts = time.monotonic() if now is None else now
+        if snap is None or snap.vram_total <= 0:
+            return AlertStatus(), False
+
+        pct = (snap.vram_used / snap.vram_total) * 100.0
+
+        # Track idle/low-water GTT baseline so sudden AMD GTT spillover spikes are caught live
+        gtt_delta = 0
+        if snap.gtt_used is not None:
+            if self._gtt_baseline is None:
+                self._gtt_baseline = snap.gtt_used
+            elif pct < 75.0:
+                # Slowly relax baseline toward normal desktop GTT usage
+                self._gtt_baseline = min(self._gtt_baseline, snap.gtt_used)
+                if snap.gtt_used < self._gtt_baseline + 64 * MIB:
+                    self._gtt_baseline = int(self._gtt_baseline * 0.95 + snap.gtt_used * 0.05)
+            gtt_delta = max(0, snap.gtt_used - self._gtt_baseline)
+
+        status = AlertStatus()
+        if snap.gtt_used is not None and gtt_delta >= self.gtt_spike_bytes and (pct >= 75.0 or snap.gtt_used >= GIB):
+            status = AlertStatus(
+                level="crit",
+                badge="SPILLOVER",
+                detail=f"AMD GTT spiked +{gtt_delta / GIB:.2f} GB ({snap.gtt_used / GIB:.2f} GB total) at {pct:.1f}% VRAM",
+            )
+        elif pct >= self.vram_crit_pct:
+            status = AlertStatus(
+                level="crit",
+                badge=f"VRAM {pct:.0f}%",
+                detail=f"VRAM usage hit {pct:.1f}% ({snap.vram_used / GIB:.2f}/{snap.vram_total / GIB:.2f} GB)",
+            )
+        elif snap.temp_c is not None and snap.temp_c >= self.temp_crit_c:
+            status = AlertStatus(
+                level="crit",
+                badge=f"TEMP {snap.temp_c:.0f}°C",
+                detail=f"GPU temperature reached {snap.temp_c:.0f}°C",
+            )
+        elif pct >= self.vram_warn_pct:
+            status = AlertStatus(
+                level="warn",
+                badge=f"VRAM {pct:.0f}%",
+                detail=f"VRAM approaching safety threshold ({pct:.1f}%)",
+            )
+        elif snap.temp_c is not None and snap.temp_c >= self.temp_warn_c:
+            status = AlertStatus(
+                level="warn",
+                badge=f"TEMP {snap.temp_c:.0f}°C",
+                detail=f"GPU temperature elevated ({snap.temp_c:.0f}°C)",
+            )
+
+        if status.level == "ok":
+            if self._ok_since_ts is None:
+                self._ok_since_ts = ts
+            elif ts - self._ok_since_ts >= 15.0:
+                self._last_notified_badge = ""
+            return status, False
+
+        self._ok_since_ts = None
+        should_notify = False
+        cooldown_elapsed = self._last_notify_ts is None or (ts - self._last_notify_ts >= self.notify_cooldown_sec)
+        if cooldown_elapsed or (status.level == "crit" and self._last_notified_badge != status.badge):
+            should_notify = True
+            self._last_notify_ts = ts
+            self._last_notified_badge = status.badge
+        return status, should_notify
+
+
+class IdleUnloadTracker:
+    """Auto-unloads loaded Ollama models when GPU stays below utilization threshold for timeout_sec."""
+
+    def __init__(self, enabled: bool = False, timeout_sec: int = 120, util_threshold_pct: float = 5.0) -> None:
+        self.enabled = enabled
+        self.timeout_sec = max(15, int(timeout_sec))
+        self.util_threshold_pct = util_threshold_pct
+        self._idle_since: float | None = None
+
+    def configure(self, enabled: bool, timeout_sec: int | None = None) -> None:
+        self.enabled = enabled
+        if timeout_sec is not None:
+            self.timeout_sec = max(15, int(timeout_sec))
+        if not enabled:
+            self._idle_since = None
+
+    def update(
+        self,
+        now: float,
+        has_loaded_models: bool,
+        gpu_util_pct: float | None,
+        is_benchmark_running: bool = False,
+    ) -> tuple[bool, int | None]:
+        """Return (should_unload_now, remaining_seconds_or_None)."""
+        if not self.enabled or not has_loaded_models or is_benchmark_running:
+            self._idle_since = None
+            return False, None
+        if gpu_util_pct is None or gpu_util_pct >= self.util_threshold_pct:
+            self._idle_since = None
+            return False, None
+
+        if self._idle_since is None:
+            self._idle_since = now
+            return False, self.timeout_sec
+
+        elapsed = now - self._idle_since
+        remaining = max(0, int(round(self.timeout_sec - elapsed)))
+        if elapsed >= self.timeout_sec:
+            self._idle_since = None
+            return True, 0
+        return False, remaining
+
+
+def send_desktop_notification(title: str, body: str, urgency: str = "normal") -> bool:
+    """Send a one-shot Linux desktop notification via notify-send (zero external Python deps)."""
+    if platform.system() != "Linux":
+        return False
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return False
+    urg = urgency if urgency in ("low", "normal", "critical") else "normal"
+    icon_path = REPO_DIR / "assets" / "logo.png"
+    cmd = [notify_bin, "-u", urg, "-a", "vramfit"]
+    if icon_path.is_file():
+        cmd.extend(["-i", str(icon_path)])
+    cmd.extend([title, body])
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError as exc:
+        logger.debug("notify-send failed: %s", exc)
+        return False
 
 
 def render_sparkline(points: list[float]) -> str:

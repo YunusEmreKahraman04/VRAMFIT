@@ -5,30 +5,41 @@
 <h1 align="center">vramfit</h1>
 
 <p align="center">
-  <strong>Live VRAM, KV-Cache, Context-Length &amp; Throughput Profiler + Obsidian Telemetry Desktop HUD for Local LLMs.</strong>
+  <strong>Ollama silently truncates 65K context to 20K — and AMD GTT spillover silently tanks decode speed by 7×.</strong><br />
+  <code>vramfit</code> catches both in real time with a zero-dependency CLI profiler + floating Obsidian Telemetry Desktop HUD.
 </p>
 
-Stop relying on static VRAM calculators. `vramfit` measures **real runtime peak VRAM**, **AMD GTT / host RAM spillover**, **Ollama silent CPU layer splits**, **silent context clamping & prompt truncation**, **prefill speed**, and **token generation speed** across context lengths and KV-cache quantizations — with **zero external Python dependencies** (Python 3.10+ stdlib only).
+Stop trusting static VRAM calculators. `vramfit` measures **real runtime peak VRAM**, **AMD GTT / host RAM spillover**, **Ollama silent CPU layer splits**, **silent context clamping & prompt truncation**, **top VRAM-hogging processes**, **prefill speed**, and **token generation speed** across context lengths and KV-cache quantizations — using **Python 3.10+ stdlib only** (`0` external Python dependencies).
 
 <p align="center">
-  <img src="assets/hud.gif" alt="vramfit Obsidian Telemetry HUD live telemetry & VRAM unload on RX 7900 XT" width="340" />
+  <img src="assets/hud.gif" alt="vramfit Obsidian Telemetry HUD — live oscilloscope sparkline, Compact Pill, Top VRAM Processes & VRAM unload on RX 7900 XT" width="350" />
   <br />
-  <img src="assets/hud_pill.png" alt="vramfit Micro-Pill collapsed mode" width="240" />
+  <img src="assets/hud_pill.png" alt="vramfit Compact Pill mode with inline VRAM unload" width="320" />
 </p>
 
 <p align="center">
-  <em>Obsidian Telemetry HUD (expanded &amp; Micro-Pill modes) — designed with Google Stitch (<a href="DESIGN_SYSTEM.md">DESIGN_SYSTEM.md</a>).</em>
+  <em>1:1 Opaque Obsidian Telemetry HUD &amp; Compact Pill (<a href="DESIGN_SYSTEM.md">DESIGN_SYSTEM.md</a>) — Linux GTK3 &amp; Windows/macOS Tkinter.</em>
 </p>
 
 ---
 
-## Why vramfit?
+## Desktop HUD Highlights (`v0.6.0`)
 
-Static formulas miss the failure modes that actually break or slow down local LLM setups:
-- **Prefill compute-buffer spikes** that OOM even when weights + KV-cache theoretically fit.
-- **Silent spillover (`SPILL`)** into host RAM / AMD GTT that drops decode from `60 t/s` to `8 t/s` without crashing.
-- **Silent CPU offloading (`CPU_SPLIT`)** where Ollama quietly moves layers off the GPU.
-- **Silent context clamping (`CAPPED`) & truncation (`TRUNCATED`)** when a server caps `num_ctx` below what you requested.
+- **Who Is Eating My VRAM? (Top VRAM Processes):** Zero-dependency GPU process monitor inside the drawer and `--probe` — reads Linux AMD `/proc/<pid>/fdinfo` (`drm-memory-vram`, deduplicated by `drm-client-id`), NVIDIA `nvidia-smi --query-compute-apps`, and merges Dockerized Ollama `/api/ps` VRAM so hidden browser/Electron/container hogs show up instantly.
+- **1-Click Compact Pill (`▬` / `⤢`):** Shrinks the HUD into a sleek single-row corner capsule (`13.1/20.0 GB · 62°C · 142W · qwen3:14b [⏏]`) so you can keep it open all day while coding or gaming.
+- **Live Spillover & Thermal Pulse Alerts:** Frame smoothly pulses amber/crimson when VRAM exceeds `90%`/`92%`, AMD GTT spikes `+512 MiB`, or GPU thermals overheat — with optional one-shot Linux `notify-send` desktop alerts.
+- **2-Click `⚡ Max Ctx` + Ready-to-Paste Command:** Pick any Ollama model or local `.gguf` file, run binary search live on the oscilloscope sparkline, and copy the optimal `OLLAMA_CONTEXT_LENGTH=... ollama run ...` or `llama-server ...` command with one click (`⧉ Copy`).
+- **Idle Auto-Unload Guardian (`⏱ Auto-Unload`):** Automatically frees VRAM (`keep_alive=0`) when GPU utilization stays `< 5%` for `1m / 2m / 5m` — ideal for 6–8 GB laptops or switching straight from local LLMs to gaming.
+
+---
+
+## Why Static VRAM Calculators Lie
+
+Formulas miss the runtime failures that actually break or crawl local LLM setups:
+- **Prefill compute-buffer spikes** that OOM even when model weights + KV-cache theoretically fit.
+- **Silent spillover (`SPILL`)** into host RAM / AMD GTT that drops generation from `60 t/s` to `8 t/s` without crashing.
+- **Silent CPU offloading (`CPU_SPLIT`)** where Ollama quietly pushes layers off the GPU.
+- **Silent context clamping (`CAPPED`) & truncation (`TRUNCATED`)** where Ollama silently caps `num_ctx` below what you requested (e.g. requesting `65536` on `qwen3:14b` and silently getting `20K–40K`).
 
 ---
 
@@ -36,10 +47,10 @@ Static formulas miss the failure modes that actually break or slow down local LL
 
 `vramfit` automatically detects GPUs and selects the **highest-VRAM discrete GPU** (ignoring low-VRAM integrated GPUs unless overridden via `--gpu`).
 
-| Platform / Vendor | VRAM | Spillover (GTT / RAM) | Thermal / Power / Util | Mechanism |
+| Platform / Vendor | VRAM & Top Procs | Spillover (GTT / RAM) | Thermal / Power / Util | Mechanism |
 |---|---|---|---|---|
-| **Linux · AMD (ROCm / Vulkan)** | Yes | Yes (GTT + RAM) | Yes (`°C`, `W`, `GPU%`) | `/sys/class/drm/card*/device/` + `hwmon` |
-| **Linux & Windows · NVIDIA** | Yes | Yes (RAM + Gen cliff) | Yes (`°C`, `W`, `GPU%`) | `nvidia-smi` (`CREATE_NO_WINDOW` on Windows) |
+| **Linux · AMD (ROCm / Vulkan)** | Yes (`/proc/*/fdinfo`) | Yes (GTT + RAM) | Yes (`°C`, `W`, `GPU%`) | `/sys/class/drm/card*/device/` + `hwmon` + DRM `fdinfo` |
+| **Linux & Windows · NVIDIA** | Yes (`compute-apps`) | Yes (RAM + Gen cliff) | Yes (`°C`, `W`, `GPU%`) | `nvidia-smi` (`CREATE_NO_WINDOW` on Windows) |
 | **macOS · Apple Silicon** | Unified | Unified RAM | — | `sysctl` + `vm_stat` |
 | **Windows · AMD** | N/A *(fallback)* | Yes (RAM + Gen cliff) | — | Falls back cleanly to System RAM + Prefill/Gen throughput (no dedicated Windows AMD VRAM API in stdlib) |
 
@@ -82,15 +93,15 @@ GPU: AMD Navi 31 [Radeon RX 7900 XT] (19.98 GB VRAM) | Backend: Ollama native (F
 
 ---
 
-## Installation & Quick Start
+## Try It in 5 Seconds
 
-Zero external dependencies — run straight from a clone, or invoke directly with `uvx` / `pipx`:
+Zero external dependencies — run directly without cloning, install globally, or clone:
 
 ```bash
-# Option A — Zero-install via uvx (no clone needed)
+# Option A — Zero-install via uvx (instant probe + top VRAM processes)
 uvx --from git+https://github.com/YunusEmreKahraman04/VRAMFIT.git vramfit --probe
 
-# Option B — Install globally via pipx (gives `vramfit` and `vramfit-hud`)
+# Option B — Install globally via pipx (provides `vramfit` and `vramfit-hud`)
 pipx install git+https://github.com/YunusEmreKahraman04/VRAMFIT.git
 
 # Option C — Clone & run directly (pure Python 3.10+ stdlib)
@@ -130,6 +141,7 @@ python3 bench.py --markdown-from examples/qwen3_14b_7900xt.json
 
 # 5) Launch the Desktop Sticky HUD (Linux GTK3 / Windows & macOS Tkinter)
 python3 hud.py
+python3 hud.py --pill              # Start collapsed in Compact Pill mode
 python3 hud.py --install-desktop   # Optional: Ubuntu/Linux app menu shortcut
 ```
 
@@ -139,15 +151,16 @@ python3 hud.py --install-desktop   # Optional: Ubuntu/Linux app menu shortcut
 
 ```text
 vramfit/
-├── hardware.py        # AMD sysfs/hwmon, NVIDIA nvidia-smi, Apple Silicon, MemorySampler
+├── hardware.py        # AMD sysfs/hwmon/DRM fdinfo, NVIDIA nvidia-smi, Apple Silicon, Top VRAM Procs
 ├── backends.py        # OpenAI SSE, Ollama native /api/chat + /api/ps, LlamaServerManager
 ├── runner.py          # ExternalRunner, Managed Mode, --find-max, --runs median aggregation
 ├── reports.py         # ASCII tables, Markdown export, --compare, --summary
 ├── cli.py             # CLI entrypoint (vramfit)
-├── hud_common.py      # User report dirs, screen clamping, safe stop, PYTHONPATH helpers
-├── hud_controller.py  # Shared async telemetry, Ollama /api/ps, and benchmark controller
-├── hud_gtk.py         # Thin Linux GTK3 floating sticky HUD view
-├── hud_tk.py          # Thin Windows / macOS Tkinter floating sticky HUD view
+├── hud_graphics.py    # Zero-dependency pure-Python RGBA VRAM gauge (92% tick) & oscilloscope renderer
+├── hud_common.py      # Alerts, Idle Auto-Unload, optimal launch command builder, report/config helpers
+├── hud_controller.py  # Shared async telemetry, Ollama /api/ps, Top Processes, & benchmark controller
+├── hud_gtk.py         # 1:1 Opaque Stitch Linux GTK3 floating HUD view
+├── hud_tk.py          # 1:1 Opaque Stitch Windows / macOS Tkinter floating HUD view
 └── hud.py             # Cross-platform HUD launcher (vramfit-hud)
 ```
 
