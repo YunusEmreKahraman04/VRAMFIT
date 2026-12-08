@@ -298,7 +298,7 @@ class TestHudCommonAndAggregation(unittest.TestCase):
         self.assertIn("-c 32768", gguf_cmd)
         self.assertIn("-ctk q8_0", gguf_cmd)
 
-    def test_pure_python_stitch_rgba_renderers(self) -> None:
+    def test_pure_python_rgba_renderers(self) -> None:
         bar_dark = render_vram_bar_rgba(300, 10, 65.0, llm_pct=55.0, theme="dark")
         bar_light = render_vram_bar_rgba(300, 10, 65.0, llm_pct=55.0, theme="light")
         self.assertEqual(len(bar_dark), 300 * 10 * 4)

@@ -235,7 +235,7 @@ def format_mini_table_pango(
     sweet_spot: dict[str, Any] | None = None,
     theme: str = "dark",
 ) -> str:
-    """Color-coded Pango markup table matching Stitch Minimalist Pro GUI (Dark & Light)."""
+    """Color-coded Pango markup table (Dark & Light themes)."""
     is_light = theme == "light"
     c_hdr = "#64748b" if is_light else "#8b949e"
     c_ctx = "#64748b" if is_light else "#8b949e"

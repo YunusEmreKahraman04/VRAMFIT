@@ -1,4 +1,4 @@
-"""Linux GTK3 Minimalist Pro GUI floating HUD (1:1 Google Stitch Dark & Light Themes)."""
+"""Linux GTK3 floating desktop HUD (Dark & Light themes)."""
 
 from __future__ import annotations
 
@@ -92,7 +92,7 @@ def _build_css(theme: str) -> bytes:
     css = f"""
 window.hud-win {{ background-color: rgba(0, 0, 0, 0); }}
 
-/* 1:1 Stitch Minimalist Pro GUI Panel -- zero outer margin or shadow halo */
+/* Opaque floating HUD panel -- zero outer margin or shadow halo */
 .hud-frame {{
     margin: 0px;
     background-color: {t["panel"]};
@@ -130,7 +130,7 @@ label {{
 }}
 .mono {{ font-family: "JetBrains Mono", "Ubuntu Mono", "DejaVu Sans Mono", monospace; }}
 
-/* Section bands matching Stitch Minimalist Pro 1:1 */
+/* Section bands */
 .sec-header {{
     padding: 9px 15px 8px 15px;
     border-bottom: 1px solid {t["border"]};
@@ -239,7 +239,7 @@ label {{
     letter-spacing: 0.8px;
 }}
 
-/* Stitch Minimalist Pro boxed Sweet Spot pill */
+/* Boxed Sweet Spot pill */
 .sweet-pill {{
     margin-top: 9px;
     padding: 5px 9px;
@@ -288,7 +288,7 @@ combobox button {{
 combobox button label {{ color: {t["text_pri"]}; }}
 combobox button:hover {{ border-color: {t["border_strong"]}; }}
 
-/* High-contrast monochrome Stitch Pro Run CTA (#F3F4F6 on dark / #0F172A on light) */
+/* High-contrast monochrome Run CTA (#F3F4F6 on dark / #0F172A on light) */
 .cta-btn {{
     background-image: none;
     background-color: {t["cta_bg"]};
@@ -616,7 +616,7 @@ def run_gtk_hud(
             self.pill_box.pack_end(self.btn_pill_eject, False, False, 0)
             self.frame_box.pack_start(self.pill_box, False, False, 0)
 
-            # === 02: FULL STITCH MINIMALIST PRO PANEL ===
+            # === 02: FULL FLOATING HUD PANEL ===
             self.full_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             self.full_box.set_size_request(340, -1)
             self.frame_box.pack_start(self.full_box, True, True, 0)

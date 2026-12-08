@@ -1,4 +1,4 @@
-"""Zero-dependency pure-Python RGBA renderers matching the Stitch Minimalist Pro GUI (Dark & Light)."""
+"""Zero-dependency pure-Python RGBA renderers for the VRAM bar and sparkline (Dark & Light)."""
 
 from __future__ import annotations
 
@@ -115,7 +115,7 @@ def render_sparkline_rgba(
     alert_level: str = "ok",
     theme: str = "dark",
 ) -> bytes:
-    """Render Stitch Minimalist Pro single-tone slate-blue/cobalt sparkline strip."""
+    """Render single-tone slate-blue/cobalt sparkline strip."""
     w = max(60, int(width))
     h = max(18, int(height))
     buf = bytearray(w * h * 4)
@@ -199,7 +199,7 @@ def render_sparkline_rgba(
             if cov > 0.0:
                 _blend_pixel(buf, (y * w + x) * 4, lr, lg, lb, cov)
 
-    # Clean live tip dot (r=1.75 matching Stitch SVG)
+    # Live tip dot
     tip_x = float(x_end)
     tip_y = ys[-1]
     for y in range(max(1, int(tip_y) - 3), min(h - 1, int(tip_y) + 4)):

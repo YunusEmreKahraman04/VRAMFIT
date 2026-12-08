@@ -6,21 +6,21 @@
 
 <p align="center">
   <strong>Ollama silently truncates 65K context to 20K — and AMD GTT spillover silently tanks decode speed by 7×.</strong><br />
-  <code>vramfit</code> catches both in real time with a zero-dependency CLI profiler + floating Obsidian Telemetry Desktop HUD.
+  <code>vramfit</code> catches both in real time with a zero-dependency CLI profiler and floating desktop HUD.
 </p>
 
 Stop trusting static VRAM calculators. `vramfit` measures **real runtime peak VRAM**, **AMD GTT / host RAM spillover**, **Ollama silent CPU layer splits**, **silent context clamping & prompt truncation**, **top VRAM-hogging processes**, **prefill speed**, and **token generation speed** across context lengths and KV-cache quantizations — using **Python 3.10+ stdlib only** (`0` external Python dependencies).
 
 <p align="center">
-  <img src="assets/hud.gif" alt="vramfit Minimalist Pro HUD — live sparkline, Top VRAM Processes & VRAM unload on RX 7900 XT" width="350" />
+  <img src="assets/hud.gif" alt="vramfit Desktop HUD — live sparkline, Top VRAM Processes & VRAM unload on RX 7900 XT" width="350" />
   &nbsp;&nbsp;
-  <img src="assets/hud_light.png" alt="vramfit Minimalist Pro HUD — Light Theme" width="350" />
+  <img src="assets/hud_light.png" alt="vramfit Desktop HUD — Light Theme" width="350" />
   <br /><br />
   <img src="assets/hud_pill.png" alt="vramfit Compact Pill mode with inline VRAM unload" width="330" />
 </p>
 
 <p align="center">
-  <em>1:1 Minimalist Pro GUI — Dark &amp; Light themes (<code>◐</code> toggle) + Compact Pill (<a href="DESIGN_SYSTEM.md">DESIGN_SYSTEM.md</a>) — Linux GTK3 &amp; Windows/macOS Tkinter.</em>
+  <em>Dark &amp; Light themes (<code>◐</code> toggle) + Compact Pill mode — native Linux GTK3 &amp; Windows/macOS Tkinter.</em>
 </p>
 
 ---
@@ -171,8 +171,8 @@ vramfit/
 ├── hud_graphics.py    # Zero-dependency pure-Python RGBA VRAM gauge (92% tick) & oscilloscope renderer
 ├── hud_common.py      # Alerts, Idle Auto-Unload, optimal launch command builder, report/config helpers
 ├── hud_controller.py  # Shared async telemetry, Ollama /api/ps, Top Processes, & benchmark controller
-├── hud_gtk.py         # 1:1 Opaque Stitch Linux GTK3 floating HUD view
-├── hud_tk.py          # 1:1 Opaque Stitch Windows / macOS Tkinter floating HUD view
+├── hud_gtk.py         # Linux GTK3 floating desktop HUD view (Dark & Light)
+├── hud_tk.py          # Windows / macOS Tkinter floating desktop HUD view (Dark & Light)
 └── hud.py             # Cross-platform HUD launcher (vramfit-hud)
 ```
 

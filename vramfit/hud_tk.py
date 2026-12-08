@@ -1,4 +1,4 @@
-"""Cross-platform opaque Tkinter Obsidian Telemetry HUD view backed by HudController."""
+"""Cross-platform Tkinter floating desktop HUD view backed by HudController."""
 
 from __future__ import annotations
 
