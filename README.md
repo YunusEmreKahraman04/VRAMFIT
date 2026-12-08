@@ -1,11 +1,23 @@
-# vramfit
+<p align="center">
+  <img src="assets/logo.svg" alt="vramfit logo" width="84" />
+</p>
 
-**Live VRAM, KV-Cache, Context-Length & Throughput Profiler + Desktop Sticky HUD for Local LLMs.**
+<h1 align="center">vramfit</h1>
+
+<p align="center">
+  <strong>Live VRAM, KV-Cache, Context-Length &amp; Throughput Profiler + Obsidian Telemetry Desktop HUD for Local LLMs.</strong>
+</p>
 
 Stop relying on static VRAM calculators. `vramfit` measures **real runtime peak VRAM**, **AMD GTT / host RAM spillover**, **Ollama silent CPU layer splits**, **silent context clamping & prompt truncation**, **prefill speed**, and **token generation speed** across context lengths and KV-cache quantizations — with **zero external Python dependencies** (Python 3.10+ stdlib only).
 
 <p align="center">
-  <img src="assets/hud.gif" alt="vramfit Desktop Sticky HUD live telemetry & VRAM unload on RX 7900 XT" width="360" />
+  <img src="assets/hud.gif" alt="vramfit Obsidian Telemetry HUD live telemetry & VRAM unload on RX 7900 XT" width="340" />
+  <br />
+  <img src="assets/hud_pill.png" alt="vramfit Micro-Pill collapsed mode" width="240" />
+</p>
+
+<p align="center">
+  <em>Obsidian Telemetry HUD (expanded &amp; Micro-Pill modes) — designed with Google Stitch (<a href="DESIGN_SYSTEM.md">DESIGN_SYSTEM.md</a>).</em>
 </p>
 
 ---

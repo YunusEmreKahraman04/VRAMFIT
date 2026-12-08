@@ -10,6 +10,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -32,8 +33,14 @@ def default_reports_dir() -> Path:
         xdg = os.environ.get("XDG_DATA_HOME")
         base = Path(xdg) if xdg else (Path.home() / ".local" / "share")
         target = base / "vramfit" / "reports"
-    target.mkdir(parents=True, exist_ok=True)
-    return target
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    except OSError as exc:
+        logger.debug("Default reports dir %s not writable (%s); falling back to temp dir", target, exc)
+        fallback = Path(tempfile.gettempdir()) / "vramfit-reports"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
 
 
 def clamp_position(
@@ -154,6 +161,8 @@ def install_desktop_entry(endpoint_url: str) -> Path:
         exec_cmd = f"env PYTHONPATH={REPO_DIR} {sys.executable} -m vramfit.hud --url {endpoint_url}"
     else:
         exec_cmd = f"{sys.executable} -m vramfit.hud --url {endpoint_url}"
+    logo_svg = REPO_DIR / "assets" / "logo.svg"
+    icon_val = str(logo_svg) if logo_svg.is_file() else "utilities-system-monitor"
     content = "\n".join(
         [
             "[Desktop Entry]",
@@ -163,7 +172,7 @@ def install_desktop_entry(endpoint_url: str) -> Path:
             "Comment=Live local LLM VRAM, thermal, power & context profiling widget",
             f"Exec={exec_cmd}",
             f"Path={Path.home()}",
-            "Icon=utilities-system-monitor",
+            f"Icon={icon_val}",
             "Terminal=false",
             "Categories=Development;System;Monitor;",
             "Keywords=llm;vram;gpu;ollama;llama;benchmark;",
@@ -186,6 +195,50 @@ def format_mini_table(results: list[dict[str, Any]], sweet_spot: dict[str, Any] 
         if sweet_spot and r.get("context") == sweet_spot.get("context") and st == "OK":
             st = "OK ★"
         lines.append(f"{c} {pk}  {pf} {gn}  {st}")
+    return "\n".join(lines)
+
+
+def format_mini_table_pango(results: list[dict[str, Any]], sweet_spot: dict[str, Any] | None = None) -> str:
+    """Color-coded Pango markup table following the Stitch Obsidian Telemetry palette."""
+    lines = ["<span foreground='#64748b'>CTX     PEAK  PREFILL   GEN  STATUS</span>"]
+    for r in results:
+        c = f"{int(r['context']):<6d}"
+        pk_gb = (r["peak_vram_bytes"] / GIB) if r.get("peak_vram_bytes") else None
+        pk = f"{pk_gb:.1f}G".rjust(5) if pk_gb is not None else "    -"
+        pf = f"{r['prefill_tps']:.0f}".rjust(7) if r.get("prefill_tps") else "      -"
+        gn = f"{r['gen_tps']:.1f}".rjust(5) if r.get("gen_tps") else "    -"
+        st = str(r.get("status") or "-")
+        is_sweet = bool(sweet_spot and r.get("context") == sweet_spot.get("context") and st == "OK")
+
+        if is_sweet:
+            lines.append(
+                f"<span foreground='#fbbf24'><b>{c}</b></span> "
+                f"<span foreground='#f8fafc'>{pk}</span>  "
+                f"<span foreground='#f8fafc'>{pf}</span> "
+                f"<span foreground='#00e5ff'><b>{gn}</b></span>  "
+                f"<span foreground='#fbbf24'><b>OK ★</b></span>"
+            )
+        elif st == "OK":
+            lines.append(
+                f"<span foreground='#cbd5e1'>{c} {pk}  {pf} {gn}</span>  "
+                f"<span foreground='#10b981'><b>OK</b></span>"
+            )
+        elif st in ("SPILL", "CPU_SPLIT", "CAPPED", "TRUNCATED"):
+            lines.append(
+                f"<span foreground='#cbd5e1'>{c}</span> "
+                f"<span foreground='#f59e0b'>{pk}</span>  "
+                f"<span foreground='#94a3b8'>{pf} {gn}</span>  "
+                f"<span foreground='#f59e0b'><b>{st}</b></span>"
+            )
+        elif st == "SKIPPED":
+            lines.append(f"<span foreground='#475569'>{c} {pk}  {pf} {gn}  SKIPPED</span>")
+        else:
+            lines.append(
+                f"<span foreground='#cbd5e1'>{c}</span> "
+                f"<span foreground='#ef4444'>{pk}</span>  "
+                f"<span foreground='#94a3b8'>{pf} {gn}</span>  "
+                f"<span foreground='#ef4444'><b>{st}</b></span>"
+            )
     return "\n".join(lines)
 
 

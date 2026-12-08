@@ -49,6 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--screenshot", default=None, help="Capture HUD PNG screenshot and exit (GTK3).")
     p.add_argument("--record-gif", default=None, help="Record a short animated HUD GIF and exit (GTK3 + Pillow).")
     p.add_argument("--expanded", action="store_true", help="Start with the results drawer expanded.")
+    p.add_argument("--pill", action="store_true", help="Start collapsed in Micro-Pill mode.")
     args = p.parse_args(argv)
 
     if args.install_desktop:
@@ -77,6 +78,7 @@ def main(argv: list[str] | None = None) -> int:
             screenshot_path=args.screenshot,
             record_gif_path=args.record_gif,
             force_expanded=args.expanded,
+            force_pill=args.pill,
         )
 
     from .hud_tk import run_tk_hud

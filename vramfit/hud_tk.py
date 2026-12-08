@@ -28,17 +28,17 @@ def run_tk_hud(endpoint_url: str, gpu_selector: str | None) -> int:
     import tkinter as tk
     from tkinter import ttk
 
-    BG = "#0a0e18"
-    BOX_BG = "#050911"
-    BORDER_OUT = "#05080f"
-    BORDER_IN = "#334155"
-    TEXT = "#f1f5f9"
-    MUTED = "#cbd5e1"
-    ACCENT = "#38bdf8"
-    OK = "#4ade80"
-    WARN = "#fbbf24"
+    BG = "#090d16"
+    BOX_BG = "#05080f"
+    BORDER_OUT = "#020409"
+    BORDER_IN = "#1f2937"
+    TEXT = "#f8fafc"
+    MUTED = "#94a3b8"
+    ACCENT = "#00e5ff"
+    OK = "#10b981"
+    WARN = "#f59e0b"
     BAD = "#ef4444"
-    SWEET = "#fde047"
+    SWEET = "#fbbf24"
 
     class VramfitTkHud:
         def __init__(self) -> None:
