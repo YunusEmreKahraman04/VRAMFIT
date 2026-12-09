@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import GIB, MIB
-from .hardware import GpuSnapshot, VramProcess
+from .hardware import GpuSnapshot, VramProcess, subprocess_no_window_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -101,15 +101,24 @@ def clamp_position(
 
 
 def stop_subprocess_safely(proc: subprocess.Popen[str] | None) -> None:
-    """Stop a child benchmark process cleanly across POSIX and Windows without killing the HUD."""
+    """Stop a child benchmark process (and its process tree on Windows) without killing the HUD."""
     if proc is None or proc.poll() is not None:
         return
     try:
         if platform.system() == "Windows":
-            proc.terminate()
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+                **subprocess_no_window_kwargs(),
+            )
+            if proc.poll() is None:
+                proc.terminate()
         else:
             proc.send_signal(signal.SIGINT)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         logger.debug("Graceful stop failed, falling back to terminate(): %s", exc)
         try:
             proc.terminate()

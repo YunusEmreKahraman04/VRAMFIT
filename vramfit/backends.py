@@ -6,6 +6,7 @@ import collections
 import http.client
 import json
 import logging
+import platform
 import re
 import socket
 import subprocess
@@ -679,13 +680,23 @@ class LlamaServerManager:
             return
         try:
             if self.proc.poll() is None:
-                self.proc.terminate()
+                if platform.system() == "Windows":
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False,
+                        **subprocess_no_window_kwargs(),
+                    )
+                if self.proc.poll() is None:
+                    self.proc.terminate()
                 try:
                     self.proc.wait(timeout=6.0)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
                     self.proc.wait(timeout=4.0)
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             logger.debug("Error stopping llama-server process: %s", exc)
         finally:
             self.proc = None

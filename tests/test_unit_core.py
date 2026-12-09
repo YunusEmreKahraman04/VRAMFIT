@@ -379,11 +379,15 @@ class TestHudCommonAndAggregation(unittest.TestCase):
         self.assertTrue(fire3)
         self.assertEqual(rem3, 0)
 
-        # Optimal command generation for Ollama & GGUF
-        ol_cmd = build_recommended_command({"mode": "external", "model": "qwen3:14b", "sweet_spot": {"context": 16384}})
+        # Optimal command generation for Ollama & GGUF (POSIX)
+        ol_cmd = build_recommended_command(
+            {"mode": "external", "model": "qwen3:14b", "sweet_spot": {"context": 16384}},
+            os_name="Linux",
+        )
         self.assertEqual(ol_cmd, "OLLAMA_CONTEXT_LENGTH=16384 ollama run qwen3:14b")
         gguf_cmd = build_recommended_command(
-            {"mode": "managed", "model": "gemma-4-12b.gguf", "sweet_spot": {"context": 32768, "kv_k": "q8_0", "kv_v": "q8_0"}}
+            {"mode": "managed", "model": "gemma-4-12b.gguf", "sweet_spot": {"context": 32768, "kv_k": "q8_0", "kv_v": "q8_0"}},
+            os_name="Linux",
         )
         assert gguf_cmd is not None
         self.assertIn("llama-server", gguf_cmd)
