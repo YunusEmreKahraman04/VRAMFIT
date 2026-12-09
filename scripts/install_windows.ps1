@@ -237,10 +237,11 @@ function Verify-Sha256([string]$FilePath, [string]$SumsFilePath, [string]$Expect
     Write-Ok "SHA-256 verified ($ExpectedFilename): $actualHash"
 }
 
-function Extract-SafeArchive([string]$PythonExe, [string]$ArchivePath, [string]$DestDir) {
-    # Extract tar.gz safely with strict path-traversal rejection using Python stdlib
-    $pyScript = @'
-import os, sys, tarfile
+function Extract-SafeArchive([string]$PythonExe, [string]$ArchivePath, [string]$DestDir, [string]$TempDir) {
+    # Write helper script to temp file (avoids PowerShell 5.1 stripping quotes in -c arguments)
+    $helperPath = Join-Path $TempDir "safe_extract.py"
+    @'
+import sys, tarfile
 from pathlib import Path
 
 archive = Path(sys.argv[1])
@@ -255,8 +256,8 @@ with tarfile.open(archive, "r:gz") as tf:
         if dest != target and dest not in target.parents:
             raise RuntimeError(f"Tar path traversal rejected: {m.name}")
     tf.extractall(dest)
-'@
-    & $PythonExe -c $pyScript $ArchivePath $DestDir
+'@ | Set-Content -Path $helperPath -Encoding ASCII
+    & $PythonExe $helperPath $ArchivePath $DestDir
     if ($LASTEXITCODE -ne 0) {
         throw "Failed extracting archive $ArchivePath safely."
     }
@@ -338,7 +339,7 @@ try {
     }
 
     $extractDir = Join-Path $tmpRoot "extracted"
-    Extract-SafeArchive -PythonExe $pythonExe -ArchivePath $archivePath -DestDir $extractDir
+    Extract-SafeArchive -PythonExe $pythonExe -ArchivePath $archivePath -DestDir $extractDir -TempDir $tmpRoot
 
     $pkgRoot = Get-ChildItem -Path $extractDir -Directory | Where-Object {
         Test-Path (Join-Path $_.FullName "vramfit\__init__.py")
