@@ -28,3 +28,15 @@ jobs:
         run: python -m compileall -q bench.py hud.py vramfit tests
       - name: Run unit & mock integration tests
         run: python -m unittest discover -s tests -v
+      - name: Test Windows secure installer (install + probe + uninstall)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          python -c "import tarfile; tf = tarfile.open('test-sdist.tar.gz', 'w:gz'); tf.add('vramfit', arcname='vramfit-test/vramfit'); tf.add('assets', arcname='vramfit-test/assets'); tf.add('LICENSE', arcname='vramfit-test/LICENSE'); tf.close()"
+          powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1 -LocalArchive .\test-sdist.tar.gz -NoPrompt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cliCmd = Join-Path $env:LOCALAPPDATA "vramfit\bin\vramfit.cmd"
+          & $cliCmd --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1 -Uninstall
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -25,7 +25,7 @@ Stop trusting static VRAM calculators. `vramfit` measures **real runtime peak VR
 
 ---
 
-## Desktop HUD Highlights (`v1.0.1`)
+## Desktop HUD Highlights (`v1.0.2`)
 
 - **Stacked VRAM Bar (Ollama vs Other Apps):** Physical GPU VRAM bar splits live occupancy into **Light Blue** (Ollama / LLM weights + KV-cache) and **Red** (all other desktop/background apps) with an inline `Ollama · Other · Free` breakdown.
 - **Minimalist Pro GUI (Dark & Light Themes):** 1-click **`◐`** theme toggle (`--theme dark|light`) with crisp `1px` borders, live sparkline, and zero outer shadow halo.
@@ -100,12 +100,17 @@ GPU: AMD Navi 31 [Radeon RX 7900 XT] (19.98 GB VRAM) | Backend: Ollama native (F
 
 ## Try It in 5 Seconds
 
-Download ready-to-run installers from **[GitHub Releases (`v1.0.1`)](https://github.com/YunusEmreKahraman04/VRAMFIT/releases/latest)** — or run directly via `uvx` / `pipx` / Python:
+Download ready-to-run installers from **[GitHub Releases (`v1.0.2`)](https://github.com/YunusEmreKahraman04/VRAMFIT/releases/latest)** — or run directly via `uvx` / `pipx` / Python:
 
-- **Windows (x64):** Download `vramfit-1.0.1-windows-x64.zip` → unzip & double-click **`vramfit-hud.exe`** (no Python required).
-- **Linux (Ubuntu / Debian):** Download `vramfit_1.0.1_all.deb` → `sudo apt install ./vramfit_1.0.1_all.deb` (adds `vramfit`, `vramfit-hud` & app menu icon).
-- **Linux (Arch / Fedora / Any):** Download `vramfit-1.0.1-linux-x64.tar.gz` → extract & run `./install.sh`.
-- **macOS (Apple Silicon):** Download `vramfit-1.0.1-macos-arm64.zip` → drag **`vramfit HUD.app`** to Applications.
+- **Windows (Recommended — Zero SmartScreen Warning, Auto-Installs Missing Python/Tkinter):** Download [`install_windows.ps1`](https://github.com/YunusEmreKahraman04/VRAMFIT/releases/latest/download/install_windows.ps1) and run:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
+  ```
+  *Verifies SHA-256 against `SHA256SUMS.txt`, auto-installs official signed Python 3.12 via `winget` if missing, optionally offers official `Ollama.Ollama`, and creates a Start Menu shortcut running signed `pythonw.exe` (uninstall anytime with `-Uninstall`).*
+- **Windows (Portable EXE ZIP):** Download `vramfit-1.0.2-windows-x64.zip` → unzip & double-click **`vramfit-hud.exe`** (no Python required; unsigned build — click *More info → Run anyway* if SmartScreen prompts).
+- **Linux (Ubuntu / Debian):** Download `vramfit_1.0.2_all.deb` → `sudo apt install ./vramfit_1.0.2_all.deb` (adds `vramfit`, `vramfit-hud` & app menu icon).
+- **Linux (Arch / Fedora / Any):** Download `vramfit-1.0.2-linux-x64.tar.gz` → extract & run `./install.sh --install-deps`.
+- **macOS (Apple Silicon):** Download `vramfit-1.0.2-macos-arm64.zip` → drag **`vramfit HUD.app`** to Applications.
 
 Zero external Python dependencies — or invoke directly from CLI:
 

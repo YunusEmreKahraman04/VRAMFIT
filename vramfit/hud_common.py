@@ -57,6 +57,11 @@ def resolve_cli_invocation() -> list[str]:
             f"Could not find {exe_name} next to {Path(sys.executable).name}. "
             f"Keep {exe_name} in the same folder as the HUD."
         )
+    py_exe = Path(sys.executable)
+    if platform.system() == "Windows" and py_exe.name.lower() == "pythonw.exe":
+        console_py = py_exe.with_name("python.exe")
+        if console_py.is_file():
+            return [str(console_py), "-u", "-m", "vramfit.cli"]
     return [sys.executable, "-u", "-m", "vramfit.cli"]
 
 

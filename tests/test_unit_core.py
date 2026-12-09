@@ -474,6 +474,18 @@ class TestHudCommonAndAggregation(unittest.TestCase):
                 sibling_cli.write_bytes(b"")
                 self.assertEqual(resolve_cli_invocation(), [str(sibling_cli.resolve())])
 
+            # Non-frozen Windows pythonw.exe prefers sibling python.exe for clean stdout pipes
+            fake_pyw = Path(tmp) / "pythonw.exe"
+            fake_py = Path(tmp) / "python.exe"
+            fake_pyw.write_bytes(b"")
+            fake_py.write_bytes(b"")
+            with (
+                mock.patch.object(sys, "frozen", False, create=True),
+                mock.patch.object(sys, "executable", str(fake_pyw)),
+                mock.patch("vramfit.hud_common.platform.system", return_value="Windows"),
+            ):
+                self.assertEqual(resolve_cli_invocation(), [str(fake_py), "-u", "-m", "vramfit.cli"])
+
     def test_cli_survives_legacy_windows_codepage_pipe(self) -> None:
         # Simulate piped Turkish/Western Windows codepages (cp1254 / cp1252) without PYTHONUTF8
         bench = str(REPO_ROOT / "bench.py")

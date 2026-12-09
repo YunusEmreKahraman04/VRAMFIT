@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to attach installers to (e.g. v1.0.1)"
+        description: "Existing release tag to attach installers to (e.g. v1.0.2)"
         required: true
-        default: "v1.0.1"
+        default: "v1.0.2"
 
 permissions:
   contents: write
@@ -68,23 +68,33 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item dist\vramfit.exe $stage\
           Copy-Item dist\vramfit-hud.exe $stage\
+          Copy-Item scripts\install_windows.ps1 $stage\
           Copy-Item LICENSE $stage\
           @"
           vramfit v$ver — Windows x64 Portable Package
           ============================================
 
-          1. Double-click vramfit-hud.exe to launch the floating Desktop HUD.
-          2. Or run CLI from PowerShell / Terminal:
-               .\vramfit.exe --probe
-               .\vramfit.exe --url http://127.0.0.1:11434 --model-name qwen3:14b
+          Option A (Recommended — Zero SmartScreen Warning, Auto-Installs Missing Python/Tkinter):
+            Right-click install_windows.ps1 -> "Run with PowerShell"
+            or run in PowerShell:
+              powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
+
+          Option B (Standalone Portable EXEs — No Python Required):
+            1. Double-click vramfit-hud.exe to launch the floating Desktop HUD.
+            2. Or run CLI from PowerShell / Terminal:
+                 .\vramfit.exe --probe
+                 .\vramfit.exe --url http://127.0.0.1:11434 --model-name qwen3:14b
 
           Keep vramfit.exe and vramfit-hud.exe in the same folder so the HUD can run benchmarks.
           "@ | Set-Content -Path "$stage\README.txt" -Encoding UTF8
           Compress-Archive -Path "$stage\*" -DestinationPath "vramfit-$ver-windows-x64.zip" -Force
+          Copy-Item scripts\install_windows.ps1 .
       - uses: actions/upload-artifact@v4
         with:
           name: windows-pkg
-          path: vramfit-*-windows-x64.zip
+          path: |
+            vramfit-*-windows-x64.zip
+            install_windows.ps1
 
   build-macos:
     needs: resolve-tag
