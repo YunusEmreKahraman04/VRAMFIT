@@ -6,6 +6,7 @@ import argparse
 import http.client
 import json
 import logging
+import platform
 import shlex
 import shutil
 import signal
@@ -116,7 +117,7 @@ def log_msg(args: argparse.Namespace, msg: str) -> None:
 def emit_event(args: argparse.Namespace, event: str, **payload: Any) -> None:
     if not getattr(args, "jsonl_events", False):
         return
-    print(json.dumps({"event": event, **payload}, ensure_ascii=False), flush=True)
+    print(json.dumps({"event": event, **payload}, ensure_ascii=True), flush=True)
 
 
 def _check_early_eos_note(res: BenchResult, max_tokens: int) -> None:
@@ -190,7 +191,7 @@ def run_managed_mode(
         print(f"[ERROR] Model file not found: {model_path}", file=sys.stderr)
         sys.exit(2)
 
-    extra_args = shlex.split(args.extra_args) if args.extra_args else []
+    extra_args = shlex.split(args.extra_args, posix=(platform.system() != "Windows")) if args.extra_args else []
     fa_style = detect_flash_attn_style(llama_bin)
 
     idle_gpu = gpu.read() if gpu else None

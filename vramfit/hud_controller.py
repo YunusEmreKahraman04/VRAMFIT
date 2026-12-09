@@ -153,7 +153,7 @@ class HudController:
         while self._alive:
             with self._lock:
                 gpu = self.gpu
-            interval = 1.0 if (gpu and gpu.vendor == "nvidia") else 0.5
+            interval = 1.0 if (gpu and (gpu.vendor == "nvidia" or gpu.windows_luid is not None)) else 0.5
             g_snap = gpu.read() if gpu else None
             r_snap = read_ram_snapshot()
 
@@ -309,24 +309,49 @@ class HudController:
             url = self.endpoint_url
             gpu_id = self.gpu.id if self.gpu else None
 
-        cmd, out_path = build_bench_cmd(url, model, preset, gpu_id, gguf_path=gguf_path)
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
-            env=build_bench_env(),
-            **subprocess_no_window_kwargs(),
-        )
+        try:
+            cmd, out_path = build_bench_cmd(url, model, preset, gpu_id, gguf_path=gguf_path)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=build_bench_env(),
+                **subprocess_no_window_kwargs(),
+            )
+        except OSError as exc:
+            logger.error("Failed to start benchmark CLI: %s", exc)
+            with self._lock:
+                self._run_state = "error"
+                self._current_step = ""
+            on_table(f"Benchmark error:\n{exc}")
+            return False
+
         with self._lock:
             self._proc = proc
             self._run_state = "running"
             self._current_step = "Starting..."
             self._latest_metric = {}
 
+        stderr_tail: list[str] = []
+
+        def drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            for raw_err in proc.stderr:
+                line_err = raw_err.strip()
+                if line_err:
+                    stderr_tail.append(line_err)
+                    if len(stderr_tail) > 12:
+                        del stderr_tail[0]
+
         def watcher() -> None:
             assert proc.stdout is not None
+            err_t = threading.Thread(target=drain_stderr, daemon=True)
+            err_t.start()
             live_rows: list[dict[str, Any]] = []
             for raw in proc.stdout:
                 line = raw.strip()
@@ -357,11 +382,15 @@ class HudController:
                         on_table(format_mini_table(live_rows))
 
             rc = proc.wait()
+            err_t.join(timeout=1.0)
             with self._lock:
                 if self._proc is proc:
                     self._proc = None
                 self._run_state = "idle" if rc == 0 else "error"
                 self._current_step = ""
+            if rc != 0 and not live_rows:
+                detail = "\n".join(stderr_tail[-3:]) if stderr_tail else f"vramfit exited with code {rc}"
+                on_table(f"Benchmark failed (exit {rc}):\n{detail}")
             on_finish(rc, out_path)
 
         threading.Thread(target=watcher, daemon=True).start()

@@ -548,6 +548,8 @@ def detect_flash_attn_style(llama_bin: str) -> str:
             [llama_bin, "--help"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
             **subprocess_no_window_kwargs(),
@@ -639,6 +641,8 @@ class LlamaServerManager:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
                 **subprocess_no_window_kwargs(),
             )

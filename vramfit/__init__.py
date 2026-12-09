@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+import sys
+
+__version__ = "1.0.1"
 REPO_URL = "https://github.com/YunusEmreKahraman04/VRAMFIT"
 
 MIB = 1024 * 1024
@@ -27,3 +29,18 @@ DEFAULT_GEN_DROP_PCT = 45.0
 DEFAULT_TIMEOUT_SEC = 300
 DEFAULT_STARTUP_TIMEOUT_SEC = 180
 DEFAULT_SAMPLE_INTERVAL_SEC = 0.05
+
+
+def configure_stdio_utf8() -> None:
+    """Prevent UnicodeEncodeError on Windows legacy/piped consoles (cp1252/cp1254/cp857)."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None or not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+            if enc != "utf-8":
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            else:
+                stream.reconfigure(errors="replace")
+        except (OSError, ValueError, AttributeError):
+            pass

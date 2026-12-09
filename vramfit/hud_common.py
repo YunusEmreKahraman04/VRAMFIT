@@ -53,6 +53,10 @@ def resolve_cli_invocation() -> list[str]:
         found = shutil.which(exe_name)
         if found:
             return [found]
+        raise FileNotFoundError(
+            f"Could not find {exe_name} next to {Path(sys.executable).name}. "
+            f"Keep {exe_name} in the same folder as the HUD."
+        )
     return [sys.executable, "-u", "-m", "vramfit.cli"]
 
 
@@ -125,10 +129,16 @@ def short_gpu_name(name: str) -> str:
 
 def list_json_reports(base_dir: Path | None = None) -> list[Path]:
     dirs: list[Path] = [default_reports_dir()]
-    root = base_dir or REPO_DIR
-    for d in (root, root / "examples"):
-        if d.is_dir() and d not in dirs:
-            dirs.append(d)
+    if base_dir is not None:
+        roots = [base_dir]
+    elif getattr(sys, "frozen", False):
+        roots = [Path(sys.executable).resolve().parent]
+    else:
+        roots = [REPO_DIR]
+    for root in roots:
+        for d in (root, root / "examples"):
+            if d.is_dir() and d not in dirs:
+                dirs.append(d)
 
     seen: set[Path] = set()
     candidates: list[Path] = []
@@ -173,9 +183,11 @@ def save_hud_config(cfg: dict[str, Any]) -> None:
 
 
 def build_bench_env() -> dict[str, str]:
-    """Ensure child `python -m vramfit.cli` resolves the package even from uninstalled clones."""
+    """Ensure child CLI runs with UTF-8 I/O on Windows and resolves the package from source clones."""
     env = os.environ.copy()
-    if (REPO_DIR / "vramfit" / "__init__.py").is_file():
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8:replace"
+    if not getattr(sys, "frozen", False) and (REPO_DIR / "vramfit" / "__init__.py").is_file():
         existing = env.get("PYTHONPATH", "")
         repo_str = str(REPO_DIR)
         parts = [p for p in existing.split(os.pathsep) if p] if existing else []
@@ -333,7 +345,15 @@ def build_bench_cmd(
     return cmd, out_path
 
 
-def build_recommended_command(report: dict[str, Any] | None) -> str | None:
+def _quote_shell_arg(arg: str, is_windows: bool) -> str:
+    if not is_windows:
+        return shlex.quote(arg)
+    if arg and not any(ch.isspace() or ch in '"&|<>^();' for ch in arg):
+        return arg
+    return '"' + arg.replace('"', '\\"') + '"'
+
+
+def build_recommended_command(report: dict[str, Any] | None, *, os_name: str | None = None) -> str | None:
     """Build a ready-to-paste launch command from a report's sweet_spot or max_safe entry."""
     if not report:
         return None
@@ -348,11 +368,15 @@ def build_recommended_command(report: dict[str, Any] | None) -> str | None:
         return None
     model = str(report.get("model") or "model")
     mode = str(report.get("mode") or "external")
+    is_win = (os_name or platform.system()) == "Windows"
+    quoted = _quote_shell_arg(model, is_win)
     if mode == "managed" or model.lower().endswith(".gguf"):
         kv_k = str(target.get("kv_k") or "f16")
         kv_v = str(target.get("kv_v") or kv_k)
-        return f"llama-server -m {shlex.quote(model)} -c {ctx} -np 1 -ngl 99 -ctk {kv_k} -ctv {kv_v} -fa on"
-    return f"OLLAMA_CONTEXT_LENGTH={ctx} ollama run {shlex.quote(model)}"
+        return f"llama-server -m {quoted} -c {ctx} -np 1 -ngl 99 -ctk {kv_k} -ctv {kv_v} -fa on"
+    if is_win:
+        return f"$env:OLLAMA_CONTEXT_LENGTH={ctx}; ollama run {quoted}"
+    return f"OLLAMA_CONTEXT_LENGTH={ctx} ollama run {quoted}"
 
 
 def _fmt_proc_mem(vram_bytes: int) -> str:
@@ -449,7 +473,7 @@ class AlertEvaluator:
             status = AlertStatus(
                 level="crit",
                 badge="SPILLOVER",
-                detail=f"AMD GTT spiked +{gtt_delta / GIB:.2f} GB ({snap.gtt_used / GIB:.2f} GB total) at {pct:.1f}% VRAM",
+                detail=f"Shared VRAM/GTT spiked +{gtt_delta / GIB:.2f} GB ({snap.gtt_used / GIB:.2f} GB total) at {pct:.1f}% VRAM",
             )
         elif pct >= self.vram_crit_pct:
             status = AlertStatus(

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import platform
 import socketserver
 import stat
 import subprocess
@@ -101,10 +102,12 @@ class TestVramfitCLI(unittest.TestCase):
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                data = json.loads(jpath.read_text())
+                data = json.loads(jpath.read_text(encoding="utf-8"))
                 statuses = {r["context"]: r["status"] for r in data["results"]}
                 self.assertEqual(statuses[4096], "OK")
                 self.assertEqual(statuses[16384], "OK")
@@ -213,10 +216,12 @@ class TestVramfitCLI(unittest.TestCase):
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 self.assertEqual(r1.returncode, 0, r1.stderr)
-                s1 = {r["context"]: r["status"] for r in json.loads(j1.read_text())["results"]}
+                s1 = {r["context"]: r["status"] for r in json.loads(j1.read_text(encoding="utf-8"))["results"]}
                 self.assertEqual(s1[8192], "OK")
                 self.assertEqual(s1[16384], "CAPPED")
 
@@ -241,10 +246,12 @@ class TestVramfitCLI(unittest.TestCase):
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 self.assertEqual(r2.returncode, 0, r2.stderr)
-                s2 = {r["context"]: r["status"] for r in json.loads(j2.read_text())["results"]}
+                s2 = {r["context"]: r["status"] for r in json.loads(j2.read_text(encoding="utf-8"))["results"]}
                 self.assertEqual(s2[4096], "CPU_SPLIT")
                 self.assertEqual(s2[8192], "SKIPPED")
 
@@ -269,10 +276,12 @@ class TestVramfitCLI(unittest.TestCase):
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 self.assertEqual(r3.returncode, 0, r3.stderr)
-                s3 = {r["context"]: r["status"] for r in json.loads(j3.read_text())["results"]}
+                s3 = {r["context"]: r["status"] for r in json.loads(j3.read_text(encoding="utf-8"))["results"]}
                 self.assertEqual(s3[4096], "OK")
                 self.assertEqual(s3[8192], "TRUNCATED")
                 self.assertEqual(s3[16384], "SKIPPED")
@@ -363,6 +372,8 @@ class TestVramfitCLI(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -439,6 +450,12 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as srv:
                 encoding="utf-8",
             )
             fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+            if platform.system() == "Windows":
+                wrapper = tmpdir / "fake_llama_server.cmd"
+                wrapper.write_text(f'@echo off\r\n"{sys.executable}" "{fake_bin}" %*\r\n', encoding="utf-8")
+                llama_arg = str(wrapper)
+            else:
+                llama_arg = str(fake_bin)
             jpath = tmpdir / "managed.json"
             proc = subprocess.run(
                 [
@@ -447,7 +464,7 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as srv:
                     "--model",
                     str(fake_model),
                     "--llama-server",
-                    str(fake_bin),
+                    llama_arg,
                     "--port",
                     "18995",
                     "--ctx",
@@ -461,10 +478,12 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as srv:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            data = json.loads(jpath.read_text())
+            data = json.loads(jpath.read_text(encoding="utf-8"))
             by_pair = {(r["kv_cache"], r["context"]): r["status"] for r in data["results"]}
             self.assertEqual(by_pair[("f16/f16", 8192)], "OK")
             self.assertEqual(by_pair[("f16/f16", 16384)], "OOM")
@@ -475,17 +494,35 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as srv:
     def test_compare_markdown_summary_on_examples(self) -> None:
         ex1 = REPO_ROOT / "examples" / "qwen3_14b_7900xt.json"
         ex2 = REPO_ROOT / "examples" / "qwen3_14b_7900xt_highctx.json"
-        r_cmp = subprocess.run([sys.executable, BENCH, "--compare", str(ex1), str(ex2)], capture_output=True, text=True)
-        self.assertEqual(r_cmp.returncode, 0)
+        r_cmp = subprocess.run(
+            [sys.executable, BENCH, "--compare", str(ex1), str(ex2)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(r_cmp.returncode, 0, r_cmp.stderr)
         self.assertIn("32768", r_cmp.stdout)
 
-        r_md = subprocess.run([sys.executable, BENCH, "--markdown-from", str(ex1)], capture_output=True, text=True)
-        self.assertEqual(r_md.returncode, 0)
+        r_md = subprocess.run(
+            [sys.executable, BENCH, "--markdown-from", str(ex1)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(r_md.returncode, 0, r_md.stderr)
         self.assertIn("`qwen3:14b`", r_md.stdout)
         self.assertIn("YunusEmreKahraman04/VRAMFIT", r_md.stdout)
 
-        r_sum = subprocess.run([sys.executable, BENCH, "--summary", str(REPO_ROOT / "examples")], capture_output=True, text=True)
-        self.assertEqual(r_sum.returncode, 0)
+        r_sum = subprocess.run(
+            [sys.executable, BENCH, "--summary", str(REPO_ROOT / "examples")],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(r_sum.returncode, 0, r_sum.stderr)
         self.assertIn("qwen3_14b_7900xt.json", r_sum.stdout)
 
 

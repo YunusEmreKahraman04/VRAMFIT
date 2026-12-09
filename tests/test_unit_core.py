@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -18,12 +20,17 @@ from vramfit.hardware import (  # noqa: E402
     GpuDevice,
     GpuSnapshot,
     VramProcess,
+    discover_gpus,
+    format_luid_tag,
     merge_ollama_vram_processes,
     parse_drm_fdinfo_vram,
     parse_nvidia_compute_apps,
     parse_nvidia_smi_csv_line,
+    parse_windows_pdh_gpu_processes,
+    parse_windows_pdh_gpu_snapshot,
     read_amd_sysfs_dir,
     select_gpu,
+    vendor_from_pci_id,
 )
 from vramfit.hud_common import (  # noqa: E402
     AlertEvaluator,
@@ -35,6 +42,7 @@ from vramfit.hud_common import (  # noqa: E402
     default_reports_dir,
     format_mini_table,
     render_sparkline,
+    resolve_cli_invocation,
 )
 from vramfit.hud_controller import HudController  # noqa: E402
 from vramfit.hud_graphics import render_sparkline_rgba, render_vram_bar_rgba  # noqa: E402
@@ -106,6 +114,81 @@ class TestHardwareParsers(unittest.TestCase):
         self.assertIsNone(select_gpu([], None))
         with self.assertRaises(ValueError):
             select_gpu([], "rtx4090")
+
+    def test_windows_dxgi_luid_and_pdh_parsers(self) -> None:
+        self.assertEqual(vendor_from_pci_id(0x1002), "amd")
+        self.assertEqual(vendor_from_pci_id(0x10DE), "nvidia")
+        self.assertEqual(vendor_from_pci_id(0x8086), "intel")
+        self.assertEqual(vendor_from_pci_id(0x1234), "gpu")
+
+        luid = format_luid_tag(0, 0x12A3B)
+        self.assertEqual(luid, "luid_0x00000000_0x00012a3b")
+
+        # Case-insensitive LUID matching, engine max across engines (sum per engine across PIDs)
+        ded_items = [
+            ("luid_0x00000000_0x00012A3B_phys_0", float(9 * GIB)),
+            ("luid_0x00000000_0x000000FF_phys_0", float(512 * MIB)),
+        ]
+        shared_items = [
+            ("luid_0x00000000_0x00012A3B_phys_0", float(768 * MIB)),
+        ]
+        engine_items = [
+            ("pid_100_luid_0x00000000_0x00012A3B_phys_0_eng_0_engtype_3D", 12.5),
+            ("pid_200_luid_0x00000000_0x00012A3B_phys_0_eng_0_engtype_3D", 45.0),
+            ("pid_200_luid_0x00000000_0x00012A3B_phys_0_eng_1_engtype_Compute", 82.4),
+            ("pid_999_luid_0x00000000_0x000000FF_phys_0_eng_0_engtype_3D", 99.0),
+        ]
+        snap = parse_windows_pdh_gpu_snapshot(luid, 16 * GIB, 16 * GIB, ded_items, shared_items, engine_items)
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertEqual(snap.vram_total, 16 * GIB)
+        self.assertEqual(snap.vram_used, 9 * GIB)
+        self.assertEqual(snap.gtt_total, 16 * GIB)
+        self.assertEqual(snap.gtt_used, 768 * MIB)
+        self.assertEqual(snap.gpu_util_pct, 82.4)
+
+        # Unified Windows iGPU combines dedicated + shared into vram_used
+        uni_snap = parse_windows_pdh_gpu_snapshot(
+            luid, 16 * GIB, 16 * GIB, [("luid_0x0_0x12a3b_phys_0", 0.0)], shared_items, [], unified=True
+        )
+        assert uni_snap is not None
+        self.assertEqual(uni_snap.vram_used, 768 * MIB)
+        self.assertIsNone(uni_snap.gtt_used)
+
+        # Empty PDH returns None rather than fabricating 0
+        self.assertIsNone(parse_windows_pdh_gpu_snapshot(luid, 16 * GIB, 16 * GIB, [], [], []))
+
+        # Process memory aggregation by PID filtered by LUID
+        proc_items = [
+            ("pid_4200_luid_0x00000000_0x00012A3B_phys_0", float(8 * GIB)),
+            ("pid_4200_luid_0x00000000_0x00012A3B_phys_1", float(512 * MIB)),
+            ("pid_8100_luid_0x00000000_0x00012A3B_phys_0", float(1 * GIB)),
+            ("pid_9999_luid_0x00000000_0x000000FF_phys_0", float(4 * GIB)),
+        ]
+        names = {4200: "ollama.exe", 8100: "chrome.exe", 9999: "other.exe"}
+        procs = parse_windows_pdh_gpu_processes(proc_items, luid_tag=luid, name_resolver=lambda p: names[p], limit=5)
+        self.assertEqual(len(procs), 2)
+        self.assertEqual(procs[0].pid, 4200)
+        self.assertEqual(procs[0].name, "ollama.exe")
+        self.assertEqual(procs[0].vram_bytes, 8 * GIB + 512 * MIB)
+        self.assertEqual(procs[1].name, "chrome.exe")
+
+        # Discrete GPU always ranks ahead of unified shared-only iGPU even if shared pool is larger
+        igpu = GpuDevice(
+            id="intel:0", vendor="intel", name="Intel Iris Xe", vram_total=16 * GIB, windows_luid="luid_0x0_0x1", windows_unified=True
+        )
+        dgpu = GpuDevice(
+            id="amd:0", vendor="amd", name="AMD Radeon RX 6600", vram_total=8 * GIB, windows_luid="luid_0x0_0x2", windows_unified=False
+        )
+        with (
+            mock.patch("vramfit.hardware._discover_nvidia_gpus", return_value=[]),
+            mock.patch("vramfit.hardware._discover_amd_gpus", return_value=[]),
+            mock.patch("vramfit.hardware._discover_windows_dxgi_gpus", return_value=[igpu, dgpu]),
+            mock.patch("vramfit.hardware._discover_apple_gpus", return_value=[]),
+        ):
+            ordered = discover_gpus()
+            self.assertEqual(ordered[0].id, "amd:0")
+            self.assertEqual(ordered[1].id, "intel:0")
 
 
 class TestHudCommonAndAggregation(unittest.TestCase):
@@ -190,7 +273,14 @@ class TestHudCommonAndAggregation(unittest.TestCase):
     def test_cli_rejects_invalid_bounds(self) -> None:
         bench = str(REPO_ROOT / "bench.py")
         for bad_args in (["--runs", "0"], ["--runs", "25"], ["--fill-ratio", "0.99"], ["--gpu", "does-not-exist-999"]):
-            proc = subprocess.run([sys.executable, bench, *bad_args], capture_output=True, text=True, check=False)
+            proc = subprocess.run(
+                [sys.executable, bench, *bad_args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
             self.assertEqual(proc.returncode, 2, f"Expected exit 2 for {bad_args}, got {proc.returncode}")
 
     def test_local_url_and_free_port(self) -> None:
@@ -211,6 +301,8 @@ class TestHudCommonAndAggregation(unittest.TestCase):
             env=build_bench_env(),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -314,6 +406,74 @@ class TestHudCommonAndAggregation(unittest.TestCase):
         self.assertEqual(len(spark), 300 * 28 * 4)
         spark_light = render_sparkline_rgba(300, 28, [85.0, 94.0], alert_level="crit", theme="light")
         self.assertEqual(len(spark_light), 300 * 28 * 4)
+
+    def test_hud_tk_contains_only_bmp_characters(self) -> None:
+        # Tcl/Tk 8.6 on Windows & macOS raises TclError for any Unicode char > U+FFFF
+        tk_src = (REPO_ROOT / "vramfit" / "hud_tk.py").read_text(encoding="utf-8")
+        non_bmp = [f"U+{ord(ch):04X}" for ch in tk_src if ord(ch) > 0xFFFF]
+        self.assertEqual(non_bmp, [], f"Non-BMP characters break Tcl/Tk 8.6 on Windows/macOS: {non_bmp}")
+
+    def test_windows_command_formatting_and_frozen_cli_resolution(self) -> None:
+        win_ol = build_recommended_command(
+            {"mode": "external", "model": "qwen3:14b", "sweet_spot": {"context": 16384}},
+            os_name="Windows",
+        )
+        self.assertEqual(win_ol, "$env:OLLAMA_CONTEXT_LENGTH=16384; ollama run qwen3:14b")
+
+        win_gguf = build_recommended_command(
+            {
+                "mode": "managed",
+                "model": r"C:\My Models\gemma 4.gguf",
+                "sweet_spot": {"context": 32768, "kv_k": "q8_0", "kv_v": "q8_0"},
+            },
+            os_name="Windows",
+        )
+        assert win_gguf is not None
+        self.assertIn(r'-m "C:\My Models\gemma 4.gguf"', win_gguf)
+
+        env = build_bench_env()
+        self.assertEqual(env.get("PYTHONUTF8"), "1")
+        self.assertEqual(env.get("PYTHONIOENCODING"), "utf-8:replace")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_hud = Path(tmp) / "vramfit-hud.exe"
+            fake_hud.write_bytes(b"")
+            with (
+                mock.patch.object(sys, "frozen", True, create=True),
+                mock.patch.object(sys, "executable", str(fake_hud)),
+                mock.patch("vramfit.hud_common.platform.system", return_value="Windows"),
+                mock.patch("vramfit.hud_common.shutil.which", return_value=None),
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    resolve_cli_invocation()
+
+                sibling_cli = Path(tmp) / "vramfit.exe"
+                sibling_cli.write_bytes(b"")
+                self.assertEqual(resolve_cli_invocation(), [str(sibling_cli.resolve())])
+
+    def test_cli_survives_legacy_windows_codepage_pipe(self) -> None:
+        # Simulate piped Turkish/Western Windows codepages (cp1254 / cp1252) without PYTHONUTF8
+        bench = str(REPO_ROOT / "bench.py")
+        ex1 = str(REPO_ROOT / "examples" / "qwen3_14b_7900xt.json")
+        ex2 = str(REPO_ROOT / "examples" / "qwen3_14b_7900xt_highctx.json")
+        for cp in ("cp1254", "cp1252"):
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = cp
+            env.pop("PYTHONUTF8", None)
+            proc = subprocess.run(
+                [sys.executable, bench, "--compare", ex1, ex2],
+                env=env,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+            proc_probe = subprocess.run(
+                [sys.executable, bench, "--probe"],
+                env=env,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc_probe.returncode, 0, proc_probe.stderr.decode("utf-8", errors="replace"))
 
 
 if __name__ == "__main__":

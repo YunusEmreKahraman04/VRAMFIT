@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to attach installers to (e.g. v1.0.0)"
+        description: "Existing release tag to attach installers to (e.g. v1.0.1)"
         required: true
-        default: "v1.0.0"
+        default: "v1.0.1"
 
 permissions:
   contents: write
@@ -49,7 +49,17 @@ jobs:
       - name: Build Windows executables (vramfit.exe + vramfit-hud.exe)
         run: |
           pyinstaller --onefile --clean --name vramfit --icon assets/logo.ico bench.py
-          pyinstaller --onefile --windowed --clean --name vramfit-hud --icon assets/logo.ico --add-data "assets/logo.ico;assets" --add-data "assets/logo.png;assets" hud.py
+          pyinstaller --onefile --windowed --clean --name vramfit-hud --icon assets/logo.ico --add-data "assets/logo.ico;assets" --add-data "assets/logo.png;assets" --hidden-import vramfit.hud_tk --hidden-import tkinter --hidden-import tkinter.ttk --hidden-import tkinter.filedialog hud.py
+      - name: Smoke-test Windows executables
+        shell: pwsh
+        run: |
+          $verOut = .\dist\vramfit.exe --version
+          Write-Host "CLI version: $verOut"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $probeOut = .\dist\vramfit.exe --probe | Out-String
+          Write-Host $probeOut
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -v
       - name: Package Windows ZIP
         shell: pwsh
         run: |
@@ -103,7 +113,7 @@ jobs:
           ICON_ARG=""
           if [ -f assets/logo.icns ]; then ICON_ARG="--icon assets/logo.icns"; fi
           pyinstaller --onefile --clean --name vramfit bench.py
-          pyinstaller --windowed --onedir --clean --name "vramfit HUD" ${ICON_ARG} --add-data "assets/logo.png:assets" hud.py
+          pyinstaller --windowed --onedir --clean --name "vramfit HUD" ${ICON_ARG} --add-data "assets/logo.png:assets" --hidden-import vramfit.hud_tk --hidden-import tkinter --hidden-import tkinter.ttk --hidden-import tkinter.filedialog hud.py
           cp dist/vramfit "dist/vramfit HUD.app/Contents/MacOS/vramfit"
       - name: Package macOS ZIP
         run: |

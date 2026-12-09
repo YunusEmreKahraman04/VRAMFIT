@@ -1,9 +1,10 @@
-"""Hardware discovery and live memory/thermal sampling (AMD Linux, NVIDIA, Apple Silicon)."""
+"""Hardware discovery and live memory/thermal sampling (AMD/Intel/NVIDIA on Linux & Windows, Apple Silicon)."""
 
 from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import platform
 import re
 import shutil
@@ -11,7 +12,7 @@ import subprocess
 import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import DEFAULT_SAMPLE_INTERVAL_SEC, GIB, MIB
 
@@ -41,17 +42,27 @@ class GpuSnapshot:
 @dataclass
 class GpuDevice:
     id: str
-    vendor: str  # "amd" | "nvidia" | "apple"
+    vendor: str  # "amd" | "nvidia" | "intel" | "apple" | "gpu"
     name: str
     vram_total: int
     sysfs_path: Path | None = None
     nvidia_index: int | None = None
+    windows_luid: str | None = None
+    windows_shared_total: int | None = None
+    windows_unified: bool = False
 
     def read(self) -> GpuSnapshot | None:
         if self.vendor == "amd" and self.sysfs_path is not None:
             return read_amd_sysfs_dir(self.sysfs_path)
         if self.vendor == "nvidia" and self.nvidia_index is not None:
             return _read_nvidia_smi_index(self.nvidia_index)
+        if self.windows_luid is not None:
+            return _read_windows_pdh_gpu(
+                self.windows_luid,
+                self.vram_total,
+                self.windows_shared_total,
+                unified=self.windows_unified,
+            )
         if self.vendor == "apple":
             ram = read_ram_snapshot()
             if ram is not None:
@@ -299,15 +310,43 @@ def parse_nvidia_smi_csv_line(line: str) -> GpuSnapshot | None:
     )
 
 
+def _find_nvidia_smi() -> str | None:
+    """Locate nvidia-smi across PATH, System32, NVSMI, and Windows DriverStore."""
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    if platform.system() == "Windows":
+        sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+        prog_files = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+        for cand in (
+            sys_root / "System32" / "nvidia-smi.exe",
+            prog_files / "NVIDIA Corporation" / "NVSMI" / "nvidia-smi.exe",
+        ):
+            if cand.is_file():
+                return str(cand)
+        driver_store = sys_root / "System32" / "DriverStore" / "FileRepository"
+        if driver_store.is_dir():
+            try:
+                for cand in sorted(driver_store.glob("nv*/nvidia-smi.exe"), reverse=True):
+                    if cand.is_file():
+                        return str(cand)
+            except OSError:
+                pass
+    return None
+
+
 def _discover_nvidia_gpus() -> list[GpuDevice]:
     gpus: list[GpuDevice] = []
-    if not shutil.which("nvidia-smi"):
+    smi = _find_nvidia_smi()
+    if not smi:
         return gpus
     try:
         proc = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used", "--format=csv,noheader,nounits"],
+            [smi, "--query-gpu=index,name,memory.total,memory.used", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
             **subprocess_no_window_kwargs(),
@@ -338,10 +377,13 @@ def _discover_nvidia_gpus() -> list[GpuDevice]:
 
 
 def _read_nvidia_smi_index(index: int) -> GpuSnapshot | None:
+    smi = _find_nvidia_smi()
+    if not smi:
+        return None
     try:
         proc = subprocess.run(
             [
-                "nvidia-smi",
+                smi,
                 "-i",
                 str(index),
                 "--query-gpu=memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw",
@@ -349,6 +391,8 @@ def _read_nvidia_smi_index(index: int) -> GpuSnapshot | None:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
             **subprocess_no_window_kwargs(),
@@ -359,6 +403,506 @@ def _read_nvidia_smi_index(index: int) -> GpuSnapshot | None:
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         logger.debug("nvidia-smi read failed for index %d: %s", index, exc)
         return None
+
+
+def vendor_from_pci_id(vendor_id: int) -> str:
+    """Map PCI vendor ID to normalized vramfit vendor string."""
+    if vendor_id in (0x1002, 0x1022):
+        return "amd"
+    if vendor_id == 0x10DE:
+        return "nvidia"
+    if vendor_id == 0x8086:
+        return "intel"
+    return "gpu"
+
+
+def format_luid_tag(high_part: int, low_part: int) -> str:
+    """Format a Windows LUID into the canonical PDH GPU instance substring."""
+    return f"luid_0x{high_part & 0xFFFFFFFF:08x}_0x{low_part & 0xFFFFFFFF:08x}"
+
+
+_LUID_RE = re.compile(r"luid_0x([0-9a-fA-F]+)_0x([0-9a-fA-F]+)")
+_PID_RE = re.compile(r"(?:^|_)pid_(\d+)(?:_|$)", re.IGNORECASE)
+_ENGINE_RE = re.compile(r"(phys_\d+_eng_\d+_engtype_.+)$", re.IGNORECASE)
+
+
+def _parse_luid_tuple(text: str) -> tuple[int, int] | None:
+    m = _LUID_RE.search(text)
+    if not m:
+        return None
+    try:
+        return int(m.group(1), 16), int(m.group(2), 16)
+    except ValueError:
+        return None
+
+
+def parse_windows_pdh_gpu_snapshot(
+    luid_tag: str,
+    vram_total: int,
+    shared_total: int | None,
+    dedicated_items: list[tuple[str, float]],
+    shared_items: list[tuple[str, float]],
+    engine_items: list[tuple[str, float]],
+    unified: bool = False,
+) -> GpuSnapshot | None:
+    """Aggregate Windows PDH GPU counter samples for one DXGI adapter LUID."""
+    target_luid = _parse_luid_tuple(luid_tag)
+    if target_luid is None or vram_total <= 0:
+        return None
+
+    ded_sum = 0
+    ded_matched = False
+    for name, val in dedicated_items:
+        if _parse_luid_tuple(name) == target_luid:
+            ded_matched = True
+            if val > 0:
+                ded_sum += int(val)
+
+    shared_sum = 0
+    shared_matched = False
+    for name, val in shared_items:
+        if _parse_luid_tuple(name) == target_luid:
+            shared_matched = True
+            if val > 0:
+                shared_sum += int(val)
+
+    # If PDH returned GPU memory instances for other adapters but this adapter is idle/sleeping, report 0 used
+    if not ded_matched and not shared_matched and not dedicated_items and not shared_items:
+        return None
+
+    engine_totals: dict[str, float] = {}
+    for name, val in engine_items:
+        if _parse_luid_tuple(name) != target_luid:
+            continue
+        if val < 0:
+            continue
+        em = _ENGINE_RE.search(name)
+        eng_key = em.group(1).lower() if em else "default"
+        engine_totals[eng_key] = engine_totals.get(eng_key, 0.0) + float(val)
+
+    util_pct: float | None = None
+    if engine_totals:
+        util_pct = round(min(100.0, max(0.0, max(engine_totals.values()))), 1)
+
+    if unified:
+        return GpuSnapshot(
+            vram_total=vram_total,
+            vram_used=max(0, ded_sum + shared_sum),
+            gtt_total=None,
+            gtt_used=None,
+            gpu_util_pct=util_pct,
+        )
+
+    return GpuSnapshot(
+        vram_total=vram_total,
+        vram_used=max(0, ded_sum),
+        gtt_total=shared_total if (shared_total and shared_total > 0) else None,
+        gtt_used=max(0, shared_sum) if (shared_matched or shared_items) else None,
+        gpu_util_pct=util_pct,
+    )
+
+
+def parse_windows_pdh_gpu_processes(
+    items: list[tuple[str, float]],
+    luid_tag: str | None = None,
+    name_resolver: Callable[[int], str] | None = None,
+    limit: int = 5,
+) -> list[VramProcess]:
+    """Aggregate Windows PDH `\\GPU Process Memory(*)\\Dedicated Usage` items by PID."""
+    target_luid = _parse_luid_tuple(luid_tag) if luid_tag else None
+    by_pid: dict[int, int] = {}
+    for name, val in items:
+        if val <= 0:
+            continue
+        if target_luid is not None and _parse_luid_tuple(name) != target_luid:
+            continue
+        pm = _PID_RE.search(name)
+        if not pm:
+            continue
+        pid = int(pm.group(1))
+        if pid <= 0:
+            continue
+        by_pid[pid] = by_pid.get(pid, 0) + int(val)
+
+    resolver = name_resolver or (lambda pid: f"pid:{pid}")
+    procs: list[VramProcess] = []
+    for pid, vram_b in sorted(by_pid.items(), key=lambda kv: kv[1], reverse=True)[: max(limit, 1)]:
+        procs.append(VramProcess(pid=pid, name=resolver(pid), vram_bytes=vram_b, source="pdh"))
+    return procs
+
+
+class _PDH_FMT_VALUE_UNION(ctypes.Union):
+    _fields_ = [
+        ("longValue", ctypes.c_long),
+        ("doubleValue", ctypes.c_double),
+        ("largeValue", ctypes.c_longlong),
+    ]
+
+
+class _PDH_FMT_COUNTERVALUE(ctypes.Structure):
+    _fields_ = [
+        ("CStatus", ctypes.c_uint32),
+        ("Value", _PDH_FMT_VALUE_UNION),
+    ]
+
+
+class _PDH_FMT_COUNTERVALUE_ITEM_W(ctypes.Structure):
+    _fields_ = [
+        ("szName", ctypes.c_wchar_p),
+        ("FmtValue", _PDH_FMT_COUNTERVALUE),
+    ]
+
+
+_PDH_FMT_DOUBLE = 0x00000200
+_PDH_FMT_LARGE = 0x00000400
+_PDH_MORE_DATA = 0x800007D2
+_PDH_VALID_STATUSES = (0, 1)  # PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA
+
+
+def _load_windows_pdh() -> Any | None:
+    if platform.system() != "Windows":
+        return None
+    try:
+        pdh = ctypes.WinDLL("pdh")  # type: ignore[attr-defined]
+        pdh.PdhOpenQueryW.argtypes = [ctypes.c_wchar_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p)]
+        pdh.PdhOpenQueryW.restype = ctypes.c_uint32
+        pdh.PdhAddEnglishCounterW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        pdh.PdhAddEnglishCounterW.restype = ctypes.c_uint32
+        pdh.PdhCollectQueryData.argtypes = [ctypes.c_void_p]
+        pdh.PdhCollectQueryData.restype = ctypes.c_uint32
+        pdh.PdhGetFormattedCounterArrayW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+        ]
+        pdh.PdhGetFormattedCounterArrayW.restype = ctypes.c_uint32
+        pdh.PdhCloseQuery.argtypes = [ctypes.c_void_p]
+        pdh.PdhCloseQuery.restype = ctypes.c_uint32
+        return pdh
+    except (OSError, AttributeError) as exc:
+        logger.debug("Unable to load Windows pdh.dll: %s", exc)
+        return None
+
+
+def _read_pdh_counter_array(pdh: Any, counter_handle: ctypes.c_void_p, fmt: int) -> list[tuple[str, float]]:
+    if not counter_handle.value:
+        return []
+    buf_size = ctypes.c_uint32(0)
+    item_count = ctypes.c_uint32(0)
+    status = pdh.PdhGetFormattedCounterArrayW(
+        counter_handle, fmt, ctypes.byref(buf_size), ctypes.byref(item_count), None
+    )
+    if status != _PDH_MORE_DATA or buf_size.value == 0:
+        return []
+
+    for _ in range(2):
+        buf = ctypes.create_string_buffer(buf_size.value)
+        status = pdh.PdhGetFormattedCounterArrayW(
+            counter_handle, fmt, ctypes.byref(buf_size), ctypes.byref(item_count), buf
+        )
+        if status == 0:
+            items_ptr = ctypes.cast(buf, ctypes.POINTER(_PDH_FMT_COUNTERVALUE_ITEM_W))
+            out: list[tuple[str, float]] = []
+            for i in range(item_count.value):
+                item = items_ptr[i]
+                if item.szName and item.FmtValue.CStatus in _PDH_VALID_STATUSES:
+                    val = (
+                        float(item.FmtValue.Value.largeValue)
+                        if fmt == _PDH_FMT_LARGE
+                        else float(item.FmtValue.Value.doubleValue)
+                    )
+                    out.append((item.szName, val))
+            return out
+        if status != _PDH_MORE_DATA or buf_size.value == 0:
+            return []
+    return []
+
+
+class _WindowsPdhGpuReader:
+    """Thread-safe persistent Windows PDH query for GPU Dedicated/Shared VRAM & Engine Utilization."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pdh: Any | None = _load_windows_pdh()
+        self._query = ctypes.c_void_p()
+        self._c_ded = ctypes.c_void_p()
+        self._c_shared = ctypes.c_void_p()
+        self._c_engine = ctypes.c_void_p()
+        self._initialized = False
+        self._available = False
+
+    def _close_unlocked(self) -> None:
+        if self._pdh is not None and self._query.value:
+            try:
+                self._pdh.PdhCloseQuery(self._query)
+            except OSError:
+                pass
+        self._query = ctypes.c_void_p()
+        self._c_ded = ctypes.c_void_p()
+        self._c_shared = ctypes.c_void_p()
+        self._c_engine = ctypes.c_void_p()
+        self._available = False
+
+    def _open_unlocked(self) -> bool:
+        self._initialized = True
+        if self._pdh is None:
+            return False
+        self._close_unlocked()
+        q = ctypes.c_void_p()
+        if self._pdh.PdhOpenQueryW(None, 0, ctypes.byref(q)) != 0 or not q.value:
+            return False
+        self._query = q
+        c_ded = ctypes.c_void_p()
+        c_shared = ctypes.c_void_p()
+        c_eng = ctypes.c_void_p()
+        ok_ded = self._pdh.PdhAddEnglishCounterW(
+            q, r"\GPU Adapter Memory(*)\Dedicated Usage", 0, ctypes.byref(c_ded)
+        ) == 0
+        ok_shared = self._pdh.PdhAddEnglishCounterW(
+            q, r"\GPU Adapter Memory(*)\Shared Usage", 0, ctypes.byref(c_shared)
+        ) == 0
+        ok_eng = self._pdh.PdhAddEnglishCounterW(
+            q, r"\GPU Engine(*)\Utilization Percentage", 0, ctypes.byref(c_eng)
+        ) == 0
+        if not ok_ded and not ok_shared:
+            self._close_unlocked()
+            return False
+        if ok_ded:
+            self._c_ded = c_ded
+        if ok_shared:
+            self._c_shared = c_shared
+        if ok_eng:
+            self._c_engine = c_eng
+        # Prime the query so rate-based engine utilization has a baseline on the next read
+        self._pdh.PdhCollectQueryData(q)
+        self._available = True
+        return True
+
+    def read_adapter(
+        self, luid_tag: str, vram_total: int, shared_total: int | None, unified: bool = False
+    ) -> GpuSnapshot | None:
+        with self._lock:
+            if not self._available and not self._open_unlocked():
+                return None
+            assert self._pdh is not None
+            if self._pdh.PdhCollectQueryData(self._query) != 0:
+                # Driver reset or sleep/wake: reopen once cleanly
+                if not self._open_unlocked() or self._pdh.PdhCollectQueryData(self._query) != 0:
+                    return None
+            ded_items = _read_pdh_counter_array(self._pdh, self._c_ded, _PDH_FMT_LARGE)
+            shared_items = _read_pdh_counter_array(self._pdh, self._c_shared, _PDH_FMT_LARGE)
+            eng_items = _read_pdh_counter_array(self._pdh, self._c_engine, _PDH_FMT_DOUBLE)
+        return parse_windows_pdh_gpu_snapshot(
+            luid_tag=luid_tag,
+            vram_total=vram_total,
+            shared_total=shared_total,
+            dedicated_items=ded_items,
+            shared_items=shared_items,
+            engine_items=eng_items,
+            unified=unified,
+        )
+
+
+_WINDOWS_PDH_READER: _WindowsPdhGpuReader | None = None
+_WINDOWS_PDH_INIT_LOCK = threading.Lock()
+
+
+def _read_windows_pdh_gpu(
+    luid_tag: str, vram_total: int, shared_total: int | None, unified: bool = False
+) -> GpuSnapshot | None:
+    global _WINDOWS_PDH_READER
+    if platform.system() != "Windows":
+        return None
+    with _WINDOWS_PDH_INIT_LOCK:
+        if _WINDOWS_PDH_READER is None:
+            _WINDOWS_PDH_READER = _WindowsPdhGpuReader()
+        reader = _WINDOWS_PDH_READER
+    return reader.read_adapter(luid_tag, vram_total, shared_total, unified=unified)
+
+
+def _resolve_windows_process_name(pid: int) -> str:
+    if platform.system() != "Windows" or pid <= 0:
+        return f"pid:{pid}"
+    try:
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        if not handle:
+            return f"pid:{pid}"
+        try:
+            size = ctypes.c_uint32(512)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)) and buf.value:
+                return Path(buf.value.replace("\\", "/")).name or f"pid:{pid}"
+        finally:
+            kernel32.CloseHandle(handle)
+    except (OSError, AttributeError):
+        pass
+    return f"pid:{pid}"
+
+
+def _list_windows_pdh_vram_processes(luid_tag: str | None = None, limit: int = 5) -> list[VramProcess]:
+    pdh = _load_windows_pdh()
+    if pdh is None:
+        return []
+    q = ctypes.c_void_p()
+    if pdh.PdhOpenQueryW(None, 0, ctypes.byref(q)) != 0 or not q.value:
+        return []
+    try:
+        c_proc = ctypes.c_void_p()
+        if pdh.PdhAddEnglishCounterW(q, r"\GPU Process Memory(*)\Dedicated Usage", 0, ctypes.byref(c_proc)) != 0:
+            return []
+        if pdh.PdhCollectQueryData(q) != 0:
+            return []
+        items = _read_pdh_counter_array(pdh, c_proc, _PDH_FMT_LARGE)
+        return parse_windows_pdh_gpu_processes(
+            items,
+            luid_tag=luid_tag,
+            name_resolver=_resolve_windows_process_name,
+            limit=limit,
+        )
+    except (OSError, AttributeError) as exc:
+        logger.debug("Windows PDH process memory query failed: %s", exc)
+        return []
+    finally:
+        try:
+            pdh.PdhCloseQuery(q)
+        except OSError:
+            pass
+
+
+def _discover_windows_dxgi_gpus(existing_nvidia: list[GpuDevice]) -> list[GpuDevice]:
+    """Discover AMD, Intel, and fallback NVIDIA GPUs on Windows via DXGI + PDH (zero external deps)."""
+    if platform.system() != "Windows":
+        return []
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class _LUID(ctypes.Structure):
+        _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+    class _DXGI_ADAPTER_DESC1(ctypes.Structure):
+        _fields_ = [
+            ("Description", ctypes.c_wchar * 128),
+            ("VendorId", ctypes.c_uint32),
+            ("DeviceId", ctypes.c_uint32),
+            ("SubSysId", ctypes.c_uint32),
+            ("Revision", ctypes.c_uint32),
+            ("DedicatedVideoMemory", ctypes.c_size_t),
+            ("DedicatedSystemMemory", ctypes.c_size_t),
+            ("SharedSystemMemory", ctypes.c_size_t),
+            ("AdapterLuid", _LUID),
+            ("Flags", ctypes.c_uint32),
+        ]
+
+    DXGI_ADAPTER_FLAG_SOFTWARE = 0x2
+    iid_factory1 = _GUID(
+        0x770AAE78,
+        0xF26F,
+        0x4DBA,
+        (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87),
+    )
+
+    gpus: list[GpuDevice] = []
+    has_nvidia_smi = bool(existing_nvidia)
+    vendor_counts: dict[str, int] = {}
+
+    try:
+        dxgi = ctypes.WinDLL("dxgi")  # type: ignore[attr-defined]
+        dxgi.CreateDXGIFactory1.argtypes = [ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
+        dxgi.CreateDXGIFactory1.restype = ctypes.c_long
+
+        factory_ptr = ctypes.c_void_p()
+        hr = dxgi.CreateDXGIFactory1(ctypes.byref(iid_factory1), ctypes.byref(factory_ptr))
+        if hr != 0 or not factory_ptr.value:
+            return []
+
+        release_proto = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)  # type: ignore[attr-defined]
+        enum_adapters1_proto = ctypes.WINFUNCTYPE(  # type: ignore[attr-defined]
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)
+        )
+        get_desc1_proto = ctypes.WINFUNCTYPE(  # type: ignore[attr-defined]
+            ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_DXGI_ADAPTER_DESC1)
+        )
+
+        f_vtable = ctypes.cast(factory_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        enum_adapters1 = enum_adapters1_proto(f_vtable[12])
+        release_factory = release_proto(f_vtable[2])
+
+        try:
+            idx = 0
+            while idx < 32:
+                adapter_ptr = ctypes.c_void_p()
+                ehr = enum_adapters1(factory_ptr, idx, ctypes.byref(adapter_ptr))
+                idx += 1
+                if ehr != 0 or not adapter_ptr.value:
+                    break
+                a_vtable = ctypes.cast(adapter_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                get_desc1 = get_desc1_proto(a_vtable[10])
+                release_adapter = release_proto(a_vtable[2])
+                try:
+                    desc = _DXGI_ADAPTER_DESC1()
+                    if get_desc1(adapter_ptr, ctypes.byref(desc)) != 0:
+                        continue
+                    if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE:
+                        continue
+                    ded_vram = int(desc.DedicatedVideoMemory)
+                    shared_mem = int(desc.SharedSystemMemory)
+                    is_unified = ded_vram == 0
+                    vram_total = ded_vram if ded_vram > 0 else shared_mem
+                    if vram_total <= 0:
+                        continue
+                    vendor = vendor_from_pci_id(int(desc.VendorId))
+                    if vendor == "nvidia" and has_nvidia_smi:
+                        continue
+                    v_idx = vendor_counts.get(vendor, 0)
+                    vendor_counts[vendor] = v_idx + 1
+                    name = (desc.Description or "").strip() or f"{vendor.upper()} GPU {v_idx}"
+                    luid_tag = format_luid_tag(int(desc.AdapterLuid.HighPart), int(desc.AdapterLuid.LowPart))
+                    gpus.append(
+                        GpuDevice(
+                            id=f"{vendor}:{v_idx}",
+                            vendor=vendor,
+                            name=name,
+                            vram_total=vram_total,
+                            windows_luid=luid_tag,
+                            windows_shared_total=shared_mem if shared_mem > 0 else None,
+                            windows_unified=is_unified,
+                        )
+                    )
+                finally:
+                    release_adapter(adapter_ptr)
+        finally:
+            release_factory(factory_ptr)
+    except (OSError, AttributeError, ValueError) as exc:
+        logger.debug("Windows DXGI GPU discovery failed: %s", exc)
+        return []
+    return gpus
 
 
 def _discover_apple_gpus() -> list[GpuDevice]:
@@ -380,9 +924,10 @@ def _discover_apple_gpus() -> list[GpuDevice]:
 
 
 def discover_gpus() -> list[GpuDevice]:
-    """Discover NVIDIA, AMD, and Apple Silicon GPUs, sorted by VRAM descending (discrete first)."""
-    gpus = _discover_nvidia_gpus() + _discover_amd_gpus() + _discover_apple_gpus()
-    gpus.sort(key=lambda g: g.vram_total, reverse=True)
+    """Discover NVIDIA, AMD, Intel, and Apple Silicon GPUs, sorted discrete-first by VRAM descending."""
+    nvidia_gpus = _discover_nvidia_gpus()
+    gpus = nvidia_gpus + _discover_amd_gpus() + _discover_windows_dxgi_gpus(nvidia_gpus) + _discover_apple_gpus()
+    gpus.sort(key=lambda g: (0 if g.windows_unified else 1, g.vram_total), reverse=True)
     return gpus
 
 
@@ -522,9 +1067,10 @@ def _list_linux_drm_vram_processes(limit: int = 5) -> list[VramProcess]:
 
 
 def _list_nvidia_vram_processes(gpu_index: int | None = None, limit: int = 5) -> list[VramProcess]:
-    if not shutil.which("nvidia-smi"):
+    smi = _find_nvidia_smi()
+    if not smi:
         return []
-    cmd = ["nvidia-smi"]
+    cmd = [smi]
     if gpu_index is not None:
         cmd.extend(["-i", str(gpu_index)])
     cmd.extend(["--query-compute-apps=pid,process_name,used_gpu_memory", "--format=csv,noheader,nounits"])
@@ -533,6 +1079,8 @@ def _list_nvidia_vram_processes(gpu_index: int | None = None, limit: int = 5) ->
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=4,
             check=False,
             **subprocess_no_window_kwargs(),
@@ -547,11 +1095,22 @@ def _list_nvidia_vram_processes(gpu_index: int | None = None, limit: int = 5) ->
 
 def list_vram_processes(gpu: GpuDevice | None = None, limit: int = 5) -> list[VramProcess]:
     """Return top GPU VRAM-consuming processes with zero external dependencies."""
+    if gpu is not None and gpu.windows_luid is not None:
+        return _list_windows_pdh_vram_processes(gpu.windows_luid, limit=limit)
     if gpu is not None and gpu.vendor == "nvidia":
-        return _list_nvidia_vram_processes(gpu.nvidia_index, limit=limit)
+        procs = _list_nvidia_vram_processes(gpu.nvidia_index, limit=limit)
+        if procs or platform.system() != "Windows":
+            return procs
+        return _list_windows_pdh_vram_processes(None, limit=limit)
     if platform.system() == "Linux":
         return _list_linux_drm_vram_processes(limit=limit)
-    if shutil.which("nvidia-smi"):
+    if platform.system() == "Windows":
+        if _find_nvidia_smi():
+            procs = _list_nvidia_vram_processes(None, limit=limit)
+            if procs:
+                return procs
+        return _list_windows_pdh_vram_processes(None, limit=limit)
+    if _find_nvidia_smi():
         return _list_nvidia_vram_processes(None, limit=limit)
     return []
 
@@ -583,7 +1142,7 @@ class MemorySampler:
 
     def __init__(self, gpu: GpuDevice | None, interval: float = DEFAULT_SAMPLE_INTERVAL_SEC) -> None:
         self.gpu = gpu
-        self.interval = max(interval, 0.15) if (gpu and gpu.vendor == "nvidia") else interval
+        self.interval = max(interval, 0.15) if (gpu and (gpu.vendor == "nvidia" or gpu.windows_luid is not None)) else interval
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._peak = MemoryPeak()

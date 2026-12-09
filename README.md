@@ -25,7 +25,7 @@ Stop trusting static VRAM calculators. `vramfit` measures **real runtime peak VR
 
 ---
 
-## Desktop HUD Highlights (`v1.0.0`)
+## Desktop HUD Highlights (`v1.0.1`)
 
 - **Stacked VRAM Bar (Ollama vs Other Apps):** Physical GPU VRAM bar splits live occupancy into **Light Blue** (Ollama / LLM weights + KV-cache) and **Red** (all other desktop/background apps) with an inline `Ollama · Other · Free` breakdown.
 - **Minimalist Pro GUI (Dark & Light Themes):** 1-click **`◐`** theme toggle (`--theme dark|light`) with crisp `1px` borders, live sparkline, and zero outer shadow halo.
@@ -55,9 +55,9 @@ Formulas miss the runtime failures that actually break or crawl local LLM setups
 | Platform / Vendor | VRAM & Top Procs | Spillover (GTT / RAM) | Thermal / Power / Util | Mechanism |
 |---|---|---|---|---|
 | **Linux · AMD (ROCm / Vulkan)** | Yes (`/proc/*/fdinfo`) | Yes (GTT + RAM) | Yes (`°C`, `W`, `GPU%`) | `/sys/class/drm/card*/device/` + `hwmon` + DRM `fdinfo` |
-| **Linux & Windows · NVIDIA** | Yes (`compute-apps`) | Yes (RAM + Gen cliff) | Yes (`°C`, `W`, `GPU%`) | `nvidia-smi` (`CREATE_NO_WINDOW` on Windows) |
+| **Linux & Windows · NVIDIA** | Yes (`nvidia-smi` + PDH fallback) | Yes (RAM + Shared + Gen cliff) | Yes (`°C`, `W`, `GPU%`) | `nvidia-smi` (PATH / NVSMI / DriverStore) + DXGI/PDH fallback |
+| **Windows · AMD / Intel** | Yes (DXGI + PDH `GPU Process Memory`) | Yes (Shared GPU Mem + RAM) | `GPU%` | Native Win32 `dxgi.dll` + `pdh.dll` (`PdhAddEnglishCounterW`, zero deps) |
 | **macOS · Apple Silicon** | Unified | Unified RAM | — | `sysctl` + `vm_stat` |
-| **Windows · AMD** | N/A *(fallback)* | Yes (RAM + Gen cliff) | — | Falls back cleanly to System RAM + Prefill/Gen throughput (no dedicated Windows AMD VRAM API in stdlib) |
 
 *Note: When `--url` points to a non-localhost/remote server, `vramfit` automatically disables local GPU VRAM checks (speed-only mode) so local VRAM is never mixed with remote throughput. Pass `--force-local-gpu` to override.*
 
@@ -100,12 +100,12 @@ GPU: AMD Navi 31 [Radeon RX 7900 XT] (19.98 GB VRAM) | Backend: Ollama native (F
 
 ## Try It in 5 Seconds
 
-Download ready-to-run installers from **[GitHub Releases (`v1.0.0`)](https://github.com/YunusEmreKahraman04/VRAMFIT/releases/latest)** — or run directly via `uvx` / `pipx` / Python:
+Download ready-to-run installers from **[GitHub Releases (`v1.0.1`)](https://github.com/YunusEmreKahraman04/VRAMFIT/releases/latest)** — or run directly via `uvx` / `pipx` / Python:
 
-- **Windows (x64):** Download `vramfit-1.0.0-windows-x64.zip` → unzip & double-click **`vramfit-hud.exe`** (no Python required).
-- **Linux (Ubuntu / Debian):** Download `vramfit_1.0.0_all.deb` → `sudo apt install ./vramfit_1.0.0_all.deb` (adds `vramfit`, `vramfit-hud` & app menu icon).
-- **Linux (Arch / Fedora / Any):** Download `vramfit-1.0.0-linux-x64.tar.gz` → extract & run `./install.sh`.
-- **macOS (Apple Silicon):** Download `vramfit-1.0.0-macos-arm64.zip` → drag **`vramfit HUD.app`** to Applications.
+- **Windows (x64):** Download `vramfit-1.0.1-windows-x64.zip` → unzip & double-click **`vramfit-hud.exe`** (no Python required).
+- **Linux (Ubuntu / Debian):** Download `vramfit_1.0.1_all.deb` → `sudo apt install ./vramfit_1.0.1_all.deb` (adds `vramfit`, `vramfit-hud` & app menu icon).
+- **Linux (Arch / Fedora / Any):** Download `vramfit-1.0.1-linux-x64.tar.gz` → extract & run `./install.sh`.
+- **macOS (Apple Silicon):** Download `vramfit-1.0.1-macos-arm64.zip` → drag **`vramfit HUD.app`** to Applications.
 
 Zero external Python dependencies — or invoke directly from CLI:
 

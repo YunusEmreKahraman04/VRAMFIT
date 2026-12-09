@@ -31,6 +31,7 @@ from . import (
     DEFAULT_VRAM_LIMIT_PCT,
     GIB,
     __version__,
+    configure_stdio_utf8,
 )
 from .backends import detect_endpoint_model_name, is_local_url
 from .hardware import (
@@ -172,6 +173,7 @@ def print_hardware_banner(
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_stdio_utf8()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -272,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
         results = run_external_mode(args, gpu, contexts)
 
     sweet_spot, max_safe = pick_recommendations(results)
-    use_gtt_col = bool(gpu and gpu.vendor == "amd")
+    use_gtt_col = bool(gpu and (gpu.vendor == "amd" or (gpu.windows_luid is not None and not gpu.windows_unified)))
     if not args.jsonl_events:
         print_table(results, use_gtt_col=use_gtt_col, sweet_spot=sweet_spot)
 
@@ -292,9 +294,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.model and sweet_spot is not None and sweet_spot.kv_k and sweet_spot.kv_v:
             fa_part = f" -fa {args.flash_attn}" if args.flash_attn != "none" else ""
             extra_part = f" {args.extra_args}" if args.extra_args else ""
+            quoted_model = (
+                f'"{args.model}"' if platform.system() == "Windows" else shlex.quote(args.model)
+            )
             print("\nRecommended llama-server command:")
             print(
-                f"  {args.llama_server} -m {shlex.quote(args.model)} "
+                f"  {args.llama_server} -m {quoted_model} "
                 f"-c {sweet_spot.context} -np 1 -ngl {args.gpu_layers} "
                 f"-ctk {sweet_spot.kv_k} -ctv {sweet_spot.kv_v}{fa_part}{extra_part}"
             )
