@@ -45,7 +45,7 @@ from vramfit.hud_common import (  # noqa: E402
     resolve_cli_invocation,
 )
 from vramfit.hud_controller import HudController  # noqa: E402
-from vramfit.hud_graphics import render_sparkline_rgba, render_vram_bar_rgba  # noqa: E402
+from vramfit.hud_graphics import render_sparkline_rgba, render_vram_bar_rgba, rgba_to_ppm  # noqa: E402
 from vramfit.runner import BenchResult, aggregate_step_runs  # noqa: E402
 
 
@@ -410,6 +410,25 @@ class TestHudCommonAndAggregation(unittest.TestCase):
         self.assertEqual(len(spark), 300 * 28 * 4)
         spark_light = render_sparkline_rgba(300, 28, [85.0, 94.0], alert_level="crit", theme="light")
         self.assertEqual(len(spark_light), 300 * 28 * 4)
+
+        ppm = rgba_to_ppm(bar_dark, 300, 10)
+        self.assertTrue(ppm.startswith(b"P6\n300 10\n255\n"))
+        self.assertEqual(len(ppm), len(b"P6\n300 10\n255\n") + 300 * 10 * 3)
+        try:
+            import tkinter as tk
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                img = tk.PhotoImage(master=root, format="ppm", data=ppm)
+                self.assertEqual(img.width(), 300)
+                self.assertEqual(img.height(), 10)
+            finally:
+                root.destroy()
+        except (ImportError, Exception) as exc:
+            # Skip live Tk PhotoImage verification on headless/no-tk environments
+            if not isinstance(exc, ImportError) and "display" not in str(exc).lower():
+                raise
 
     def test_hud_tk_contains_only_bmp_characters(self) -> None:
         # Tcl/Tk 8.6 on Windows & macOS raises TclError for any Unicode char > U+FFFF

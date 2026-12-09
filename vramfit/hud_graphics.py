@@ -211,3 +211,12 @@ def render_sparkline_rgba(
                 _blend_pixel(buf, (y * w + x) * 4, lr, lg, lb, 0.35 * (1.0 - (d - 1.8)))
 
     return bytes(buf)
+
+
+def rgba_to_ppm(rgba: bytes, width: int, height: int) -> bytes:
+    """Convert raw 8-bit RGBA bytes into binary P6 PPM bytes for zero-dependency tk.PhotoImage."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    rgb = bytearray(rgba)
+    del rgb[3::4]
+    return f"P6\n{w} {h}\n255\n".encode("ascii") + bytes(rgb)

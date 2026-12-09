@@ -1,4 +1,4 @@
-"""Cross-platform Tkinter floating desktop HUD view backed by HudController."""
+"""Cross-platform Tkinter floating desktop HUD view with full Linux GTK3 parity."""
 
 from __future__ import annotations
 
@@ -10,12 +10,11 @@ import platform
 from pathlib import Path
 from typing import Any, Callable
 
-from . import GIB
+from . import GIB, MIB
+from .hardware import VramProcess
 from .hud_common import (
     build_recommended_command,
     clamp_position,
-    format_mini_table,
-    format_vram_processes_text,
     list_json_reports,
     load_hud_config,
     resolve_asset_path,
@@ -23,6 +22,7 @@ from .hud_common import (
     short_gpu_name,
 )
 from .hud_controller import HudController
+from .hud_graphics import render_sparkline_rgba, render_vram_bar_rgba, rgba_to_ppm
 from .reports import fmt_gb, fmt_tps, format_markdown_report
 
 logger = logging.getLogger(__name__)
@@ -31,52 +31,66 @@ AUTO_UNLOAD_STEPS = (0, 60, 120, 300)
 
 TK_THEMES: dict[str, dict[str, str]] = {
     "dark": {
-        "bg": "#14171c",
+        "panel": "#14171c",
+        "canvas": "#0e1014",
         "ol_bg": "#181c22",
-        "drawer_bg": "#0e1014",
-        "box_bg": "#14161a",
-        "ctrl_bg": "#1b1f26",
-        "hover_bg": "#242a34",
-        "border_out": "#262a31",
-        "border_in": "#262a31",
-        "text": "#f3f4f6",
-        "subtext": "#cbd5e1",
-        "muted": "#8b949e",
-        "dim": "#6e7681",
+        "control": "#1b1f26",
+        "input": "#14161a",
+        "hover": "#232832",
+        "border": "#262b33",
+        "border_strong": "#323842",
+        "border_subtle": "#22262e",
+        "text_pri": "#f3f4f6",
+        "text_sec": "#8b949e",
+        "text_mut": "#6e7681",
         "accent": "#58a6ff",
-        "llm_bar": "#58a6ff",
+        "accent_soft": "#192638",
+        "accent_bdr": "#2b4f7c",
+        "llm_dot": "#58a6ff",
+        "other_dot": "#f85149",
         "cta_bg": "#f3f4f6",
+        "cta_hover": "#ffffff",
         "cta_fg": "#0e1014",
         "ok": "#3fb950",
         "warn": "#d29922",
+        "warn_bg": "#2e2412",
         "warn_pulse": "#fbbf24",
-        "bad": "#f85149",
-        "bad_pulse": "#f87171",
-        "bad_text": "#fca5a5",
+        "danger": "#f85149",
+        "danger_bg": "#331719",
+        "danger_pulse": "#f87171",
+        "row_hl": "#1b1f26",
+        "sel_bg": "#23436e",
     },
     "light": {
-        "bg": "#ffffff",
+        "panel": "#ffffff",
+        "canvas": "#f8fafc",
         "ol_bg": "#f8fafc",
-        "drawer_bg": "#f8fafc",
-        "box_bg": "#ffffff",
-        "ctrl_bg": "#f1f5f9",
-        "hover_bg": "#e2e8f0",
-        "border_out": "#cbd5e1",
-        "border_in": "#e2e8f0",
-        "text": "#0f172a",
-        "subtext": "#334155",
-        "muted": "#475569",
-        "dim": "#64748b",
+        "control": "#f1f5f9",
+        "input": "#ffffff",
+        "hover": "#e2e8f0",
+        "border": "#e2e8f0",
+        "border_strong": "#cbd5e1",
+        "border_subtle": "#e2e8f0",
+        "text_pri": "#0f172a",
+        "text_sec": "#475569",
+        "text_mut": "#64748b",
         "accent": "#2563eb",
-        "llm_bar": "#38bdf8",
+        "accent_soft": "#eff6ff",
+        "accent_bdr": "#93c5fd",
+        "llm_dot": "#38bdf8",
+        "other_dot": "#ef4444",
         "cta_bg": "#0f172a",
+        "cta_hover": "#1e293b",
         "cta_fg": "#ffffff",
         "ok": "#16a34a",
         "warn": "#d97706",
+        "warn_bg": "#fef3c7",
         "warn_pulse": "#f59e0b",
-        "bad": "#dc2626",
-        "bad_pulse": "#ef4444",
-        "bad_text": "#dc2626",
+        "danger": "#dc2626",
+        "danger_bg": "#fee2e2",
+        "danger_pulse": "#ef4444",
+        "row_hl": "#f1f5f9",
+        "sel_bg": "#bfdbfe",
     },
 }
 
@@ -94,8 +108,8 @@ def _enable_windows_dpi_awareness() -> None:
             pass
 
 
-def _enable_windows_taskbar_presence(root: Any) -> None:
-    """Ensure borderless overrideredirect(True) window stays visible in Windows Taskbar & Alt+Tab."""
+def _style_windows_borderless_window(root: Any) -> None:
+    """Keep borderless window visible in Windows Taskbar/Alt+Tab and enable Win11 rounded corners."""
     if platform.system() != "Windows":
         return
     try:
@@ -108,10 +122,20 @@ def _enable_windows_taskbar_presence(root: Any) -> None:
         style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         style = (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+        try:
+            # Windows 11 native subtle rounded corners (no-op on Windows 10)
+            DWMWA_WINDOW_CORNER_PREFERENCE = 33
+            DWMWCP_ROUND = 2
+            pref = ctypes.c_int(DWMWCP_ROUND)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(  # type: ignore[attr-defined]
+                hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref)
+            )
+        except (AttributeError, OSError):
+            pass
         root.withdraw()
         root.after(10, root.deiconify)
     except (AttributeError, OSError) as exc:
-        logger.debug("Unable to update Windows taskbar style: %s", exc)
+        logger.debug("Unable to apply Windows window styling: %s", exc)
 
 
 def _ui_fonts() -> tuple[str, str]:
@@ -121,6 +145,12 @@ def _ui_fonts() -> tuple[str, str]:
     if sys_name == "Darwin":
         return "Helvetica Neue", "Menlo"
     return "TkDefaultFont", "TkFixedFont"
+
+
+def _fmt_proc_mem(vram_bytes: int) -> str:
+    if vram_bytes >= GIB:
+        return f"{vram_bytes / GIB:.2f}G"
+    return f"{vram_bytes / MIB:.0f}M"
 
 
 def run_tk_hud(
@@ -135,6 +165,72 @@ def run_tk_hud(
     from tkinter import filedialog, ttk
 
     ui_font, mono_font = _ui_fonts()
+
+    class _Tooltip:
+        """Minimal theme-aware hover tooltip matching GTK tooltips."""
+
+        def __init__(self, widget: Any, text_fn: Callable[[], str], pal_fn: Callable[[], dict[str, str]]) -> None:
+            self.widget = widget
+            self.text_fn = text_fn
+            self.pal_fn = pal_fn
+            self._after_id: str | None = None
+            self._tip: tk.Toplevel | None = None
+            widget.bind("<Enter>", self._schedule, add="+")
+            widget.bind("<Leave>", self._hide, add="+")
+            widget.bind("<ButtonPress>", self._hide, add="+")
+
+        def _schedule(self, _ev: Any = None) -> None:
+            self._cancel()
+            try:
+                self._after_id = self.widget.after(450, self._show)
+            except tk.TclError:
+                pass
+
+        def _cancel(self) -> None:
+            if self._after_id is not None:
+                try:
+                    self.widget.after_cancel(self._after_id)
+                except tk.TclError:
+                    pass
+                self._after_id = None
+
+        def _show(self) -> None:
+            self._after_id = None
+            txt = self.text_fn()
+            if not txt:
+                return
+            try:
+                p = self.pal_fn()
+                tip = tk.Toplevel(self.widget)
+                tip.wm_overrideredirect(True)
+                tip.attributes("-topmost", True)
+                x = self.widget.winfo_rootx() + 6
+                y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+                tip.wm_geometry(f"+{x}+{y}")
+                frm = tk.Frame(tip, bg=p["border_strong"], padx=1, pady=1)
+                frm.pack()
+                tk.Label(
+                    frm,
+                    text=txt,
+                    bg=p["canvas"],
+                    fg=p["text_pri"],
+                    padx=7,
+                    pady=3,
+                    font=(ui_font, 8),
+                    justify="left",
+                ).pack()
+                self._tip = tip
+            except tk.TclError:
+                self._tip = None
+
+        def _hide(self, _ev: Any = None) -> None:
+            self._cancel()
+            if self._tip is not None:
+                try:
+                    self._tip.destroy()
+                except tk.TclError:
+                    pass
+                self._tip = None
 
     class VramfitTkHud:
         def __init__(self) -> None:
@@ -156,29 +252,37 @@ def run_tk_hud(
             )
 
             self.pinned: bool = bool(saved.get("pinned", True))
-            self.pill_mode: bool = True if force_pill else bool(saved.get("pill_mode", False))
+            self.pill_mode: bool = True if force_pill else (False if force_expanded else bool(saved.get("pill_mode", False)))
             self.expanded: bool = True if force_expanded else bool(saved.get("expanded", False))
             if force_pill:
                 self.expanded = False
-            elif force_expanded:
-                self.pill_mode = False
 
             self.auto_unload_sec: int = auto_sec if auto_sec in AUTO_UNLOAD_STEPS else 0
             self.notify_enabled: bool = notify_on
             self.saved_pos = (int(saved["x"]), int(saved["y"])) if ("x" in saved and "y" in saved) else None
-            self.spark_pts: collections.deque[float] = collections.deque([0.0] * 38, maxlen=38)
+            self.spark_pts: collections.deque[float] = collections.deque(maxlen=44)
             self.active_report: dict[str, Any] | None = None
             self.active_cmd: str | None = None
             self.selected_gguf: str | None = None
             self.report_paths: list[Path] = []
+            self._gpu_label_to_id: dict[str, str] = {}
             self._alive = True
             self._pulse_phase = False
             self._drag_off_x = 0
             self._drag_off_y = 0
             self._last_alert_level = "ok"
+            self._last_alert_detail = ""
+            self._bar_w = 326
+            self._bar_h = 10
+            self._spark_w = 326
+            self._spark_h = 28
+            self._img_vram_bar: tk.PhotoImage | None = None
+            self._img_spark: tk.PhotoImage | None = None
+            self._tooltips: list[_Tooltip] = []
 
             self.root = tk.Tk()
             self.root.title("vramfit HUD")
+            self.root.resizable(False, False)
             ico = resolve_asset_path("logo.ico")
             if ico is not None:
                 try:
@@ -199,15 +303,15 @@ def run_tk_hud(
             self._apply_theme()
             self._load_reports_and_latest()
             self._trigger_model_refresh()
-            self._sync_mode_visibility()
+            self._sync_mode_visibility(preserve_pos=False)
 
             self.root.update_idletasks()
             if self.saved_pos is not None:
                 cx, cy = clamp_position(
                     self.saved_pos[0],
                     self.saved_pos[1],
-                    max(self.root.winfo_reqwidth(), 336),
-                    max(self.root.winfo_reqheight(), 220),
+                    max(self.root.winfo_reqwidth(), 280),
+                    max(self.root.winfo_reqheight(), 48),
                     0,
                     0,
                     self.root.winfo_screenwidth(),
@@ -217,7 +321,7 @@ def run_tk_hud(
             else:
                 self._snap_corner("right")
 
-            _enable_windows_taskbar_presence(self.root)
+            _style_windows_borderless_window(self.root)
             self._tick()
 
         @property
@@ -232,223 +336,439 @@ def run_tk_hud(
             except (tk.TclError, RuntimeError):
                 pass
 
+        def _add_tooltip(self, widget: Any, text: str | Callable[[], str]) -> None:
+            fn = text if callable(text) else (lambda t=text: t)
+            self._tooltips.append(_Tooltip(widget, fn, lambda: self._pal))
+
         def _bind_drag(self, widget: Any) -> None:
-            widget.bind("<ButtonPress-1>", self._start_drag)
-            widget.bind("<B1-Motion>", self._do_drag)
-            widget.bind("<ButtonRelease-1>", lambda _e: self._persist())
+            widget.bind("<ButtonPress-1>", self._start_drag, add="+")
+            widget.bind("<B1-Motion>", self._do_drag, add="+")
+            widget.bind("<ButtonRelease-1>", lambda _e: self._persist(), add="+")
+
+        def _attach_hover(
+            self,
+            btn: tk.Button,
+            bg_normal: Callable[[], str],
+            bg_hover: Callable[[], str],
+            fg_normal: Callable[[], str],
+            fg_hover: Callable[[], str],
+            border_frame: tk.Frame | None = None,
+            bdr_normal: Callable[[], str] | None = None,
+            bdr_hover: Callable[[], str] | None = None,
+        ) -> None:
+            def on_enter(_ev: Any) -> None:
+                if str(btn["state"]) == "disabled":
+                    return
+                btn.configure(bg=bg_hover(), fg=fg_hover())
+                if border_frame is not None and bdr_hover is not None:
+                    border_frame.configure(bg=bdr_hover())
+
+            def on_leave(_ev: Any) -> None:
+                btn.configure(bg=bg_normal(), fg=fg_normal())
+                if border_frame is not None and bdr_normal is not None:
+                    border_frame.configure(bg=bdr_normal())
+
+            btn.bind("<Enter>", on_enter, add="+")
+            btn.bind("<Leave>", on_leave, add="+")
+
+        def _make_bordered_btn(
+            self,
+            parent: tk.Widget,
+            text: str,
+            cmd: Callable[[], None],
+            font_spec: tuple[Any, ...],
+            padx: int = 8,
+            pady: int = 2,
+        ) -> tuple[tk.Frame, tk.Button]:
+            wrap = tk.Frame(parent, padx=1, pady=1)
+            btn = tk.Button(
+                wrap,
+                text=text,
+                command=cmd,
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                padx=padx,
+                pady=pady,
+                cursor="hand2",
+                font=font_spec,
+            )
+            btn.pack(fill="both", expand=True)
+            return wrap, btn
 
         def _build_ui(self) -> None:
             p = self._pal
-            self.outer = tk.Frame(self.root, bg=p["border_out"], padx=1, pady=1)
+            self.outer = tk.Frame(self.root, bg=p["border_strong"], padx=1, pady=1)
             self.outer.pack(fill="both", expand=True)
-            self.rim = tk.Frame(self.outer, bg=p["border_in"], padx=1, pady=1)
+            self.rim = tk.Frame(self.outer, bg=p["panel"], padx=0, pady=0)
             self.rim.pack(fill="both", expand=True)
 
-            # === COMPACT PILL ===
-            self.pill_frame = tk.Frame(self.rim, bg=p["bg"], padx=10, pady=5)
-            self.lbl_pill_dot = tk.Label(self.pill_frame, text="●", fg=p["ok"], bg=p["bg"], font=(ui_font, 9))
-            self.lbl_pill_dot.pack(side="left")
-            self.lbl_pill_text = tk.Label(self.pill_frame, text="-", fg=p["text"], bg=p["bg"], font=(mono_font, 9, "bold"))
-            self.lbl_pill_text.pack(side="left", padx=(5, 8))
+            # === 01: COMPACT PILL MODE ===
+            self.pill_frame = tk.Frame(self.rim, padx=12, pady=6)
+            self.lbl_pill_dot = tk.Label(self.pill_frame, text="●", font=(ui_font, 9))
+            self.lbl_pill_dot.pack(side="left", padx=(0, 6))
+            self.pill_readout = tk.Frame(self.pill_frame)
+            self.pill_readout.pack(side="left", fill="x", expand=True)
+            self.lbl_pill_vram = tk.Label(self.pill_readout, text="-", font=(mono_font, 9, "bold"))
+            self.lbl_pill_vram.pack(side="left")
+            self.lbl_pill_meta = tk.Label(self.pill_readout, text=" | idle", font=(mono_font, 9))
+            self.lbl_pill_meta.pack(side="left")
+
             self.btn_pill_expand = tk.Button(
                 self.pill_frame,
-                text="+",
+                text="↗",
                 command=self._toggle_pill,
                 relief="flat",
                 bd=0,
+                highlightthickness=0,
                 padx=5,
+                pady=1,
                 cursor="hand2",
                 font=(ui_font, 9, "bold"),
             )
-            self.btn_pill_expand.pack(side="right")
+            self.btn_pill_expand.pack(side="right", padx=(2, 0))
+            self._add_tooltip(self.btn_pill_expand, "Expand full HUD")
+            self._attach_hover(
+                self.btn_pill_expand,
+                lambda: self._pal["panel"],
+                lambda: self._pal["hover"],
+                lambda: self._pal["text_mut"],
+                lambda: self._pal["text_pri"],
+            )
+
             self.btn_pill_eject = tk.Button(
                 self.pill_frame,
                 text="Eject",
                 command=self._on_eject,
                 relief="flat",
                 bd=0,
-                padx=5,
+                highlightthickness=0,
+                padx=6,
+                pady=1,
                 state="disabled",
                 cursor="hand2",
                 font=(mono_font, 8, "bold"),
             )
-            self.btn_pill_eject.pack(side="right", padx=(0, 4))
+            self.btn_pill_eject.pack(side="right", padx=(8, 2))
+            self._add_tooltip(self.btn_pill_eject, "Unload active Ollama model from VRAM")
+            self._attach_hover(
+                self.btn_pill_eject,
+                lambda: self._pal["panel"],
+                lambda: self._pal["hover"],
+                lambda: self._pal["text_sec"],
+                lambda: self._pal["text_pri"],
+            )
 
-            # === FULL OPAQUE CARD ===
-            self.body = tk.Frame(self.rim, bg=p["bg"], padx=12, pady=9)
+            # === 02: FULL FLOATING HUD PANEL ===
+            self.body = tk.Frame(self.rim)
+            self.dividers: list[tk.Frame] = []
 
-            self.top_bar = tk.Frame(self.body, bg=p["bg"])
-            self.top_bar.pack(fill="x", pady=(0, 6))
+            def add_divider() -> tk.Frame:
+                d = tk.Frame(self.body, height=1)
+                d.pack(fill="x")
+                self.dividers.append(d)
+                return d
 
-            self.lbl_dot = tk.Label(self.top_bar, text="●", fg=p["ok"], bg=p["bg"], font=(ui_font, 9))
+            # (a) Minimal Header Bar
+            self.sec_hdr = tk.Frame(self.body, padx=14, pady=8)
+            self.sec_hdr.pack(fill="x")
+            self.lbl_dot = tk.Label(self.sec_hdr, text="●", font=(ui_font, 9))
             self.lbl_dot.pack(side="left")
-            self.lbl_brand = tk.Label(self.top_bar, text="VRAMFIT", fg=p["subtext"], bg=p["bg"], font=(ui_font, 9, "bold"))
-            self.lbl_brand.pack(side="left", padx=(4, 5))
-            self.lbl_alert_chip = tk.Label(self.top_bar, text="", fg=p["warn"], bg=p["bg"], font=(mono_font, 8, "bold"))
-            self.lbl_alert_chip.pack(side="left")
+            self.lbl_brand = tk.Label(self.sec_hdr, text="VRAMFIT", font=(ui_font, 9, "bold"))
+            self.lbl_brand.pack(side="left", padx=(6, 6))
+            self.alert_chip_wrap = tk.Frame(self.sec_hdr, padx=1, pady=1)
+            self.lbl_alert_chip = tk.Label(self.alert_chip_wrap, text="", padx=5, pady=0, font=(mono_font, 8, "bold"))
+            self.lbl_alert_chip.pack()
+            self._add_tooltip(self.lbl_alert_chip, lambda: self._last_alert_detail)
 
-            self.header_buttons: list[tk.Button] = []
-            for key, txt, cmd in (
-                ("close", "×", self._close),
-                ("expand", "▴" if self.expanded else "▾", self._toggle_drawer),
-                ("pill", "—", self._toggle_pill),
-                ("theme", "◐", self._toggle_theme),
-                ("pin", "Pin", self._toggle_pin),
-                ("right", "→", lambda: self._snap_corner("right")),
-                ("left", "←", lambda: self._snap_corner("left")),
+            self.header_buttons: list[tuple[str, tk.Button]] = []
+            for key, txt, tip, cmd in (
+                ("close", "×", "Close", self._close),
+                ("expand", "▴" if self.expanded else "▾", "Toggle benchmark & processes drawer", self._toggle_drawer),
+                ("pill", "—", "Collapse to Compact Pill", self._toggle_pill),
+                ("pin", "Pin", "Always on top", self._toggle_pin),
+                ("right", "→", "Snap top-right", lambda: self._snap_corner("right")),
+                ("left", "←", "Snap top-left", lambda: self._snap_corner("left")),
+                ("theme", "◐", "Switch Dark / Light theme", self._toggle_theme),
             ):
                 b = tk.Button(
-                    self.top_bar,
+                    self.sec_hdr,
                     text=txt,
                     command=cmd,
                     relief="flat",
                     bd=0,
-                    padx=4,
-                    pady=0,
+                    highlightthickness=0,
+                    padx=5,
+                    pady=1,
                     cursor="hand2",
-                    font=(ui_font, 8 if key == "pin" else 9, "bold" if key == "close" else "normal"),
+                    font=(ui_font, 8 if key == "pin" else 9, "bold" if key in ("close", "pin") else "normal"),
                 )
                 b.pack(side="right", padx=1)
-                self.header_buttons.append(b)
-                if key == "expand":
-                    self.btn_expand = b
+                self._add_tooltip(b, tip)
+                self.header_buttons.append((key, b))
+                if key == "close":
+                    self._attach_hover(
+                        b,
+                        lambda: self._pal["panel"],
+                        lambda: self._pal["danger_bg"],
+                        lambda: self._pal["text_mut"],
+                        lambda: self._pal["danger"],
+                    )
                 elif key == "pin":
+                    self._attach_hover(
+                        b,
+                        lambda: self._pal["panel"],
+                        lambda: self._pal["hover"],
+                        lambda: self._pal["accent"] if self.pinned else self._pal["text_mut"],
+                        lambda: self._pal["accent"] if self.pinned else self._pal["text_pri"],
+                    )
                     self.btn_pin = b
-                elif key == "theme":
-                    self.btn_theme = b
+                else:
+                    self._attach_hover(
+                        b,
+                        lambda: self._pal["panel"],
+                        lambda: self._pal["hover"],
+                        lambda: self._pal["text_mut"],
+                        lambda: self._pal["text_pri"],
+                    )
+                    if key == "expand":
+                        self.btn_expand = b
+                    elif key == "theme":
+                        self.btn_theme = b
 
-            self.sep_top = tk.Frame(self.body, height=1)
-            self.sep_top.pack(fill="x", pady=(0, 5))
+            add_divider()
 
-            self.gpu_row = tk.Frame(self.body)
-            self.gpu_row.pack(fill="x", pady=(0, 6))
-            self.lbl_gpu = tk.Label(self.gpu_row, text=self._gpu_header_text(), font=(ui_font, 9))
-            self.lbl_gpu.pack(side="left")
-            self.lbl_sensors = tk.Label(self.gpu_row, text="", font=(mono_font, 9, "bold"))
+            # (b) Hardware Row
+            self.sec_hw = tk.Frame(self.body, padx=14, pady=7)
+            self.sec_hw.pack(fill="x")
+            self.hw_left = tk.Frame(self.sec_hw)
+            self.hw_left.pack(side="left", fill="x", expand=True)
+            self.lbl_gpu_name = tk.Label(self.hw_left, text="", font=(ui_font, 9, "bold"))
+            self.lbl_gpu_name.pack(side="left")
+            self.lbl_gpu_dot = tk.Label(self.hw_left, text="", font=(ui_font, 9))
+            self.lbl_gpu_dot.pack(side="left")
+            self.lbl_gpu_cap = tk.Label(self.hw_left, text="", font=(ui_font, 9))
+            self.lbl_gpu_cap.pack(side="left")
+            self._update_gpu_header()
+            self.lbl_sensors = tk.Label(self.sec_hw, text="", font=(mono_font, 9))
             self.lbl_sensors.pack(side="right")
 
-            self.vrow = tk.Frame(self.body)
-            self.vrow.pack(fill="x")
-            self.lbl_vram = tk.Label(self.vrow, text="-", font=(mono_font, 11, "bold"))
-            self.lbl_vram.pack(side="left")
-            self.lbl_vram_pct = tk.Label(self.vrow, text="-", font=(mono_font, 10, "bold"))
-            self.lbl_vram_pct.pack(side="right")
+            add_divider()
 
-            self.vram_canvas = tk.Canvas(self.body, height=10, highlightthickness=1)
-            self.vram_canvas.pack(fill="x", pady=(4, 3))
-            self.vram_rect_llm = self.vram_canvas.create_rectangle(0, 1, 0, 9, fill=p["llm_bar"], width=0)
-            self.vram_rect_other = self.vram_canvas.create_rectangle(0, 1, 0, 9, fill=p["bad"], width=0)
+            # (c) Hero VRAM Block
+            self.sec_vram = tk.Frame(self.body, padx=14, pady=10)
+            self.sec_vram.pack(fill="x")
 
-            self.lbl_vram_split = tk.Label(self.body, text="", anchor="w", font=(mono_font, 7))
-            self.lbl_vram_split.pack(fill="x", pady=(0, 4))
+            self.vrow = tk.Frame(self.sec_vram)
+            self.vrow.pack(fill="x", pady=(0, 6))
+            self.vram_left = tk.Frame(self.vrow)
+            self.vram_left.pack(side="left")
+            self.lbl_vram_used = tk.Label(self.vram_left, text="-", font=(mono_font, 14, "bold"))
+            self.lbl_vram_used.pack(side="left", anchor="s")
+            self.lbl_vram_tot = tk.Label(self.vram_left, text="", font=(mono_font, 10))
+            self.lbl_vram_tot.pack(side="left", anchor="s", padx=(4, 0), pady=(0, 2))
+            self.lbl_vram_pct = tk.Label(self.vrow, text="-", font=(mono_font, 12, "bold"))
+            self.lbl_vram_pct.pack(side="right", anchor="s")
 
-            self.spark_canvas = tk.Canvas(self.body, height=30, highlightthickness=1)
-            self.spark_canvas.pack(fill="x", pady=(0, 4))
+            # Pixel-identical rounded stacked VRAM bar (render_vram_bar_rgba -> PPM)
+            self.lbl_vram_bar_img = tk.Label(self.sec_vram, bd=0, highlightthickness=0)
+            self.lbl_vram_bar_img.pack(fill="x", pady=(0, 5))
 
-            self.lbl_mem2 = tk.Label(self.body, text="RAM: -", anchor="w", font=(mono_font, 8))
-            self.lbl_mem2.pack(fill="x", pady=(0, 6))
+            # Color-coded stacked VRAM legend
+            self.split_row = tk.Frame(self.sec_vram)
+            self.split_row.pack(fill="x", pady=(0, 6))
+            self.lbl_dot_llm = tk.Label(self.split_row, text="●", font=(ui_font, 8))
+            self.lbl_dot_llm.pack(side="left")
+            self.lbl_txt_llm = tk.Label(self.split_row, text=" Ollama ", font=(mono_font, 8))
+            self.lbl_txt_llm.pack(side="left")
+            self.lbl_val_llm = tk.Label(self.split_row, text="0.0G", font=(mono_font, 8, "bold"))
+            self.lbl_val_llm.pack(side="left", padx=(0, 10))
 
-            self.lrow = tk.Frame(self.body, padx=7, pady=4, highlightthickness=1)
-            self.lrow.pack(fill="x", pady=(0, 6))
-            self.lbl_loaded = tk.Label(self.lrow, text="VRAM idle · no loaded Ollama model", anchor="w", font=(mono_font, 8))
-            self.lbl_loaded.pack(side="left", fill="x", expand=True)
+            self.lbl_dot_oth = tk.Label(self.split_row, text="●", font=(ui_font, 8))
+            self.lbl_dot_oth.pack(side="left")
+            self.lbl_txt_oth = tk.Label(self.split_row, text=" Other ", font=(mono_font, 8))
+            self.lbl_txt_oth.pack(side="left")
+            self.lbl_val_oth = tk.Label(self.split_row, text="0.0G", font=(mono_font, 8, "bold"))
+            self.lbl_val_oth.pack(side="left", padx=(0, 10))
+
+            self.lbl_val_free = tk.Label(self.split_row, text="· Free -", font=(mono_font, 8))
+            self.lbl_val_free.pack(side="left")
+
+            # Pixel-identical gradient oscilloscope sparkline (render_sparkline_rgba -> PPM)
+            self.lbl_spark_img = tk.Label(self.sec_vram, bd=0, highlightthickness=0)
+            self.lbl_spark_img.pack(fill="x", pady=(0, 6))
+
+            # GTT / Shared + RAM split row
+            self.mem_row = tk.Frame(self.sec_vram)
+            self.mem_row.pack(fill="x")
+            self.gtt_box = tk.Frame(self.mem_row)
+            self.gtt_box.pack(side="left")
+            self.lbl_gtt_key = tk.Label(self.gtt_box, text="", font=(mono_font, 8))
+            self.lbl_gtt_key.pack(side="left")
+            self.lbl_gtt_val = tk.Label(self.gtt_box, text="", font=(mono_font, 8))
+            self.lbl_gtt_val.pack(side="left")
+
+            self.lbl_mem_dot = tk.Label(self.mem_row, text="", font=(mono_font, 8))
+            self.lbl_mem_dot.pack(side="left", expand=True)
+
+            self.ram_box = tk.Frame(self.mem_row)
+            self.ram_box.pack(side="right")
+            self.lbl_ram_key = tk.Label(self.ram_box, text="RAM ", font=(mono_font, 8))
+            self.lbl_ram_key.pack(side="left")
+            self.lbl_ram_val = tk.Label(self.ram_box, text="-", font=(mono_font, 8))
+            self.lbl_ram_val.pack(side="left")
+
+            add_divider()
+
+            # (d) Active Ollama Model Strip
+            self.sec_ol = tk.Frame(self.body, padx=14, pady=7)
+            self.sec_ol.pack(fill="x")
+            self.ol_left = tk.Frame(self.sec_ol)
+            self.ol_left.pack(side="left", fill="x", expand=True)
+            self.lbl_ol_dot = tk.Label(self.ol_left, text="", font=(ui_font, 9))
+            self.lbl_ol_dot.pack(side="left")
+            self.lbl_ol_name = tk.Label(self.ol_left, text="VRAM idle · no loaded Ollama model", font=(mono_font, 9))
+            self.lbl_ol_name.pack(side="left")
+            self.lbl_ol_meta = tk.Label(self.ol_left, text="", font=(mono_font, 8))
+            self.lbl_ol_meta.pack(side="left")
+            self.lbl_ol_idle = tk.Label(self.ol_left, text="", font=(mono_font, 8))
+            self.lbl_ol_idle.pack(side="left")
+
             self.btn_eject = tk.Button(
-                self.lrow,
+                self.sec_ol,
                 text="Eject",
                 command=self._on_eject,
                 relief="flat",
                 bd=0,
-                padx=5,
+                highlightthickness=0,
+                padx=6,
+                pady=1,
                 state="disabled",
                 cursor="hand2",
                 font=(mono_font, 8, "bold"),
             )
             self.btn_eject.pack(side="right")
+            self._add_tooltip(self.btn_eject, "Unload active Ollama models from VRAM")
+            self._attach_hover(
+                self.btn_eject,
+                lambda: self._pal["ol_bg"],
+                lambda: self._pal["hover"],
+                lambda: self._pal["text_sec"],
+                lambda: self._pal["text_pri"],
+            )
 
-            self.srow = tk.Frame(self.body)
-            self.srow.pack(fill="x", pady=(2, 4))
-            self.stat_frames: list[tuple[tk.Frame, tk.Label, tk.Label, str]] = []
-            self.val_prefill = self._stat_box(self.srow, "PREFILL", "text")
-            self.val_gen = self._stat_box(self.srow, "GEN", "accent")
-            self.val_peak = self._stat_box(self.srow, "PEAK", "text")
+            add_divider()
 
-            self.frow = tk.Frame(self.body)
-            self.frow.pack(fill="x", pady=(2, 0))
-            self.lbl_sweet = tk.Label(self.frow, text="★ No report yet", font=(mono_font, 8, "bold"))
-            self.lbl_sweet.pack(side="left")
-            self.lbl_step = tk.Label(self.frow, text="", font=(mono_font, 8))
+            # (e) 3-Column Hairline-Divided Telemetry Strip + Boxed Sweet Spot Pill
+            self.sec_tel = tk.Frame(self.body, padx=14, pady=10)
+            self.sec_tel.pack(fill="x")
+
+            self.srow = tk.Frame(self.sec_tel)
+            self.srow.pack(fill="x")
+            self.stat_cells: list[tuple[tk.Frame, tk.Label, tk.Frame, tk.Label, tk.Label]] = []
+            self.stat_vdivs: list[tk.Frame] = []
+            self.val_prefill = self._make_stat_cell(self.srow, "PREFILL", pad_left=0)
+            self._add_vdiv(self.srow)
+            self.val_gen = self._make_stat_cell(self.srow, "GEN", pad_left=10)
+            self._add_vdiv(self.srow)
+            self.val_peak = self._make_stat_cell(self.srow, "PEAK", pad_left=10)
+
+            self.sweet_wrap = tk.Frame(self.sec_tel, padx=1, pady=1)
+            self.sweet_wrap.pack(fill="x", pady=(9, 0))
+            self.sweet_pill = tk.Frame(self.sweet_wrap, padx=9, pady=5)
+            self.sweet_pill.pack(fill="x")
+            self.lbl_sweet_star = tk.Label(self.sweet_pill, text="★ ", font=(mono_font, 8, "bold"))
+            self.lbl_sweet_star.pack(side="left")
+            self.lbl_sweet_title = tk.Label(self.sweet_pill, text="No report yet", font=(mono_font, 8))
+            self.lbl_sweet_title.pack(side="left")
+            self.lbl_sweet_ctx = tk.Label(self.sweet_pill, text="", font=(mono_font, 8))
+            self.lbl_sweet_ctx.pack(side="left")
+            self.lbl_sweet_gen = tk.Label(self.sweet_pill, text="", font=(mono_font, 8, "bold"))
+            self.lbl_sweet_gen.pack(side="left")
+            self.lbl_step = tk.Label(self.sweet_pill, text="", font=(mono_font, 8))
             self.lbl_step.pack(side="right")
 
-            # Bind dragging across all non-interactive card & pill surfaces
-            for w in (
-                self.outer,
-                self.rim,
-                self.pill_frame,
-                self.lbl_pill_dot,
-                self.lbl_pill_text,
-                self.body,
-                self.top_bar,
-                self.lbl_dot,
-                self.lbl_brand,
-                self.lbl_alert_chip,
-                self.gpu_row,
-                self.lbl_gpu,
-                self.lbl_sensors,
-                self.vrow,
-                self.lbl_vram,
-                self.lbl_vram_pct,
-                self.vram_canvas,
-                self.lbl_vram_split,
-                self.spark_canvas,
-                self.lbl_mem2,
-                self.lrow,
-                self.lbl_loaded,
-                self.srow,
-                self.frow,
-                self.lbl_sweet,
-                self.lbl_step,
-            ):
-                self._bind_drag(w)
-            for sf, stitle, sval, _role in self.stat_frames:
-                self._bind_drag(sf)
-                self._bind_drag(stitle)
-                self._bind_drag(sval)
+            self.drawer_div = add_divider()
 
-            # === RECESSED DRAWER ===
-            self.drawer = tk.Frame(self.body, padx=6, pady=7)
+            # (f) Recessed Expandable Drawer
+            self.drawer = tk.Frame(self.body, padx=14, pady=10)
+
+            # URL row
             self.urow = tk.Frame(self.drawer)
-            self.urow.pack(fill="x", pady=(0, 5))
+            self.urow.pack(fill="x", pady=(0, 7))
+            self.url_wrap = tk.Frame(self.urow, padx=1, pady=1)
+            self.url_wrap.pack(side="left", fill="x", expand=True, padx=(0, 6))
             self.url_var = tk.StringVar(value=self.ctrl.endpoint_url)
-            self.ent_url = tk.Entry(self.urow, textvariable=self.url_var, relief="flat", font=(mono_font, 8))
-            self.ent_url.pack(side="left", fill="x", expand=True, padx=(0, 4), ipady=2)
+            self.ent_url = tk.Entry(self.url_wrap, textvariable=self.url_var, relief="flat", bd=0, font=(mono_font, 9))
+            self.ent_url.pack(fill="x", ipady=4, ipadx=6)
             self.ent_url.bind("<Return>", lambda _e: self._on_apply_url())
             self.ent_url.bind("<Button-1>", self._focus_entry)
-            self.btn_url_apply = tk.Button(
-                self.urow, text="↻", command=self._on_apply_url, relief="flat", padx=6, cursor="hand2", font=(ui_font, 9)
-            )
-            self.btn_url_apply.pack(side="right")
+            self.ent_url.bind("<FocusIn>", lambda _e: self.url_wrap.configure(bg=self._pal["accent"]))
+            self.ent_url.bind("<FocusOut>", lambda _e: self.url_wrap.configure(bg=self._pal["border"]))
+            self._add_tooltip(self.ent_url, "LLM server URL (Ollama :11434, llama-server :8080, LM Studio :1234)")
 
+            self.btn_url_wrap, self.btn_url_apply = self._make_bordered_btn(
+                self.urow, "↻", self._on_apply_url, (ui_font, 9), padx=8, pady=2
+            )
+            self.btn_url_wrap.pack(side="right", fill="y")
+            self._add_tooltip(self.btn_url_apply, "Apply URL and refresh models")
+            self._attach_hover(
+                self.btn_url_apply,
+                lambda: self._pal["control"],
+                lambda: self._pal["hover"],
+                lambda: self._pal["text_sec"],
+                lambda: self._pal["text_pri"],
+                self.btn_url_wrap,
+                lambda: self._pal["border"],
+                lambda: self._pal["border_strong"],
+            )
+
+            # Multi-GPU selector (only when >1 GPU detected)
             self.cmb_gpu: ttk.Combobox | None = None
             if len(self.ctrl.gpus) > 1:
-                self.gpu_var = tk.StringVar(value=self.ctrl.gpu.id if self.ctrl.gpu else "")
+                gpu_labels: list[str] = []
+                active_label = ""
+                for i, g in enumerate(self.ctrl.gpus):
+                    lbl = f"GPU {i} · {short_gpu_name(g.name)} ({g.vram_total / GIB:.0f}G)"
+                    gpu_labels.append(lbl)
+                    self._gpu_label_to_id[lbl] = g.id
+                    if self.ctrl.gpu and g.id == self.ctrl.gpu.id:
+                        active_label = lbl
+                self.gpu_var = tk.StringVar(value=active_label or gpu_labels[0])
                 self.cmb_gpu = ttk.Combobox(
                     self.drawer,
                     textvariable=self.gpu_var,
-                    values=[g.id for g in self.ctrl.gpus],
+                    values=gpu_labels,
                     state="readonly",
+                    font=(ui_font, 9),
                 )
-                self.cmb_gpu.pack(fill="x", pady=(0, 5))
+                self.cmb_gpu.pack(fill="x", pady=(0, 7))
                 self.cmb_gpu.bind("<<ComboboxSelected>>", self._on_gpu_changed)
 
+            # Row 1: Model + GGUF + Preset
             self.r1 = tk.Frame(self.drawer)
-            self.r1.pack(fill="x", pady=(0, 5))
+            self.r1.pack(fill="x", pady=(0, 7))
             self.model_var = tk.StringVar(value="qwen3:14b")
-            self.cmb_model = ttk.Combobox(self.r1, textvariable=self.model_var, state="readonly", width=15)
-            self.cmb_model.pack(side="left", fill="x", expand=True, padx=(0, 4))
-            self.btn_gguf = tk.Button(
-                self.r1, text="GGUF", command=self._on_pick_gguf, relief="flat", padx=5, cursor="hand2", font=(mono_font, 8)
+            self.cmb_model = ttk.Combobox(self.r1, textvariable=self.model_var, state="readonly", width=16, font=(mono_font, 9))
+            self.cmb_model.pack(side="left", fill="x", expand=True, padx=(0, 5))
+            self.cmb_model.bind("<<ComboboxSelected>>", self._on_model_changed)
+
+            self.btn_gguf_wrap, self.btn_gguf = self._make_bordered_btn(
+                self.r1, "GGUF", self._on_pick_gguf, (mono_font, 8), padx=7, pady=2
             )
-            self.btn_gguf.pack(side="left", padx=(0, 4))
+            self.btn_gguf_wrap.pack(side="left", padx=(0, 5), fill="y")
+            self._add_tooltip(self.btn_gguf, "Pick a local .gguf file to profile via llama-server")
+            self._attach_hover(
+                self.btn_gguf,
+                lambda: self._pal["control"],
+                lambda: self._pal["hover"],
+                lambda: self._pal["text_sec"],
+                lambda: self._pal["text_pri"],
+                self.btn_gguf_wrap,
+                lambda: self._pal["border"],
+                lambda: self._pal["border_strong"],
+            )
+
             self.preset_var = tk.StringVar(value="4K–32K")
             self.cmb_preset = ttk.Combobox(
                 self.r1,
@@ -456,174 +776,579 @@ def run_tk_hud(
                 values=("4K–32K", "2K–16K", "32K–64K", "Find Max"),
                 state="readonly",
                 width=9,
+                font=(mono_font, 9),
             )
             self.cmb_preset.pack(side="right")
 
+            # Row 2: Run CTA + Max Ctx + Stop + Report dropdown + MD
             self.r2 = tk.Frame(self.drawer)
-            self.r2.pack(fill="x", pady=(0, 5))
+            self.r2.pack(fill="x", pady=(0, 7))
             self.btn_start = tk.Button(
-                self.r2, text="▶ Run", command=lambda: self._start_bench(None), relief="flat", padx=7, cursor="hand2", font=(ui_font, 8, "bold")
+                self.r2,
+                text="▶ Run",
+                command=lambda: self._start_bench(None),
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                padx=10,
+                pady=3,
+                cursor="hand2",
+                font=(ui_font, 9, "bold"),
             )
-            self.btn_start.pack(side="left", padx=(0, 4))
-            self.btn_max = tk.Button(
-                self.r2, text="Max Ctx", command=lambda: self._start_bench("Find Max"), relief="flat", padx=6, cursor="hand2", font=(ui_font, 8, "bold")
+            self.btn_start.pack(side="left", padx=(0, 5))
+            self._attach_hover(
+                self.btn_start,
+                lambda: self._pal["cta_bg"],
+                lambda: self._pal["cta_hover"],
+                lambda: self._pal["cta_fg"],
+                lambda: self._pal["cta_fg"],
             )
-            self.btn_max.pack(side="left", padx=(0, 4))
-            self.btn_stop = tk.Button(
-                self.r2, text="■ Stop", command=self.ctrl.stop_bench, relief="flat", padx=7, cursor="hand2", font=(ui_font, 8, "bold")
+
+            self.btn_max_wrap, self.btn_max = self._make_bordered_btn(
+                self.r2, "⚡ Max Ctx", lambda: self._start_bench("Find Max"), (ui_font, 8, "bold"), padx=7, pady=2
             )
+            self.btn_max_wrap.pack(side="left", padx=(0, 5), fill="y")
+            self._add_tooltip(self.btn_max, "1-click binary search for exact max safe context")
+            self._attach_hover(
+                self.btn_max,
+                lambda: self._pal["control"],
+                lambda: self._pal["accent_soft"],
+                lambda: self._pal["accent"],
+                lambda: self._pal["accent"],
+                self.btn_max_wrap,
+                lambda: self._pal["border"],
+                lambda: self._pal["accent_bdr"],
+            )
+
+            self.btn_stop_wrap, self.btn_stop = self._make_bordered_btn(
+                self.r2, "■ Stop", self.ctrl.stop_bench, (ui_font, 9, "bold"), padx=9, pady=2
+            )
+            self._attach_hover(
+                self.btn_stop,
+                lambda: self._pal["danger_bg"],
+                lambda: self._pal["danger"],
+                lambda: self._pal["danger"],
+                lambda: "#ffffff",
+                self.btn_stop_wrap,
+                lambda: self._pal["danger"],
+                lambda: self._pal["danger"],
+            )
+
             self.report_var = tk.StringVar()
-            self.cmb_report = ttk.Combobox(self.r2, textvariable=self.report_var, state="readonly", width=10)
-            self.cmb_report.pack(side="left", fill="x", expand=True, padx=(0, 4))
+            self.cmb_report = ttk.Combobox(self.r2, textvariable=self.report_var, state="readonly", width=11, font=(mono_font, 8))
+            self.cmb_report.pack(side="left", fill="x", expand=True, padx=(0, 5))
             self.cmb_report.bind("<<ComboboxSelected>>", self._on_report_selected)
-            self.btn_md = tk.Button(
-                self.r2, text="MD", command=self._on_copy_md, relief="flat", padx=5, cursor="hand2", font=(mono_font, 8, "bold")
-            )
-            self.btn_md.pack(side="right")
 
-            # Command copy strip
-            self.cmd_row = tk.Frame(self.drawer, padx=5, pady=3)
+            self.btn_md_wrap, self.btn_md = self._make_bordered_btn(
+                self.r2, "MD", self._on_copy_md, (mono_font, 8, "bold"), padx=7, pady=2
+            )
+            self.btn_md_wrap.pack(side="right", fill="y")
+            self._add_tooltip(self.btn_md, "Copy active report as Reddit/GitHub Markdown")
+            self._attach_hover(
+                self.btn_md,
+                lambda: self._pal["control"],
+                lambda: self._pal["hover"],
+                lambda: self._pal["text_sec"],
+                lambda: self._pal["text_pri"],
+                self.btn_md_wrap,
+                lambda: self._pal["border"],
+                lambda: self._pal["border_strong"],
+            )
+
+            # Command Copy strip
+            self.cmd_wrap = tk.Frame(self.drawer, padx=1, pady=1)
+            self.cmd_row = tk.Frame(self.cmd_wrap, padx=8, pady=4)
+            self.cmd_row.pack(fill="x")
             self.lbl_cmd = tk.Label(self.cmd_row, text="", anchor="w", font=(mono_font, 8))
-            self.lbl_cmd.pack(side="left", fill="x", expand=True)
-            self.btn_copy_cmd = tk.Button(
-                self.cmd_row, text="Copy", command=self._on_copy_cmd, relief="flat", padx=6, cursor="hand2", font=(mono_font, 8, "bold")
+            self.lbl_cmd.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            self._add_tooltip(self.lbl_cmd, lambda: self.active_cmd or "")
+            self.btn_copy_wrap, self.btn_copy_cmd = self._make_bordered_btn(
+                self.cmd_row, "Copy", self._on_copy_cmd, (mono_font, 8, "bold"), padx=7, pady=1
             )
-            self.btn_copy_cmd.pack(side="right")
+            self.btn_copy_wrap.pack(side="right")
+            self._add_tooltip(self.btn_copy_cmd, "Copy optimal launch command to clipboard")
+            self._attach_hover(
+                self.btn_copy_cmd,
+                lambda: self._pal["control"],
+                lambda: self._pal["hover"],
+                lambda: self._pal["text_sec"],
+                lambda: self._pal["text_pri"],
+                self.btn_copy_wrap,
+                lambda: self._pal["border"],
+                lambda: self._pal["border_strong"],
+            )
 
-            self.lbl_table = tk.Label(
+            # Color-coded Precision Results Table (read-only selectable tk.Text)
+            self.txt_table = tk.Text(
                 self.drawer,
-                text="No measurements yet.",
-                justify="left",
-                anchor="nw",
-                padx=6,
-                pady=5,
+                height=2,
+                width=38,
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                wrap="none",
+                cursor="arrow",
+                padx=2,
+                pady=3,
                 font=(mono_font, 8),
+                state="disabled",
             )
-            self.lbl_table.pack(fill="x", pady=(0, 5))
+            self.txt_table.pack(fill="x", pady=(0, 7))
+            self._set_table_plain("No measurements yet.")
 
-            # Top VRAM Processes
-            self.pbox = tk.Frame(self.drawer, padx=6, pady=5)
-            self.pbox.pack(fill="x", pady=(0, 5))
-            self.lbl_procs_hdr = tk.Label(self.pbox, text="TOP VRAM PROCESSES", anchor="w", font=(mono_font, 7, "bold"))
-            self.lbl_procs_hdr.pack(fill="x")
-            self.lbl_procs = tk.Label(
-                self.pbox, text="Scanning GPU processes...", justify="left", anchor="w", font=(mono_font, 8)
+            # Top VRAM Processes bordered well
+            self.pbox_wrap = tk.Frame(self.drawer, padx=1, pady=1)
+            self.pbox_wrap.pack(fill="x", pady=(0, 8))
+            self.pbox = tk.Frame(self.pbox_wrap, padx=9, pady=6)
+            self.pbox.pack(fill="x")
+            self.pbox_hdr = tk.Frame(self.pbox)
+            self.pbox_hdr.pack(fill="x", pady=(0, 4))
+            self.lbl_procs_hdr = tk.Label(self.pbox_hdr, text="TOP VRAM PROCESSES", anchor="w", font=(mono_font, 8, "bold"))
+            self.lbl_procs_hdr.pack(side="left")
+            self.btn_procs_refresh = tk.Button(
+                self.pbox_hdr,
+                text="↻",
+                command=self.ctrl.refresh_processes_now_async,
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                padx=4,
+                pady=0,
+                cursor="hand2",
+                font=(ui_font, 9),
             )
-            self.lbl_procs.pack(fill="x")
+            self.btn_procs_refresh.pack(side="right")
+            self._add_tooltip(self.btn_procs_refresh, "Refresh GPU processes")
+            self._attach_hover(
+                self.btn_procs_refresh,
+                lambda: self._pal["input"],
+                lambda: self._pal["hover"],
+                lambda: self._pal["text_mut"],
+                lambda: self._pal["text_pri"],
+            )
 
-            # Guardrails row
+            self.txt_procs = tk.Text(
+                self.pbox,
+                height=1,
+                width=36,
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                wrap="none",
+                cursor="arrow",
+                padx=0,
+                pady=0,
+                font=(mono_font, 8),
+                state="disabled",
+            )
+            self.txt_procs.pack(fill="x")
+            self._render_procs_widget([])
+
+            # Guardrails Footer (2 equal chip buttons)
             self.grow = tk.Frame(self.drawer)
             self.grow.pack(fill="x")
-            self.btn_auto = tk.Button(
-                self.grow, text="", command=self._on_cycle_auto_unload, relief="flat", padx=6, pady=2, cursor="hand2", font=(mono_font, 8)
+            self.btn_auto_wrap, self.btn_auto = self._make_bordered_btn(
+                self.grow, "", self._on_cycle_auto_unload, (mono_font, 8), padx=6, pady=3
             )
-            self.btn_auto.pack(side="left", fill="x", expand=True, padx=(0, 4))
-            self.btn_notify = tk.Button(
-                self.grow, text="", command=self._on_toggle_notify, relief="flat", padx=6, pady=2, cursor="hand2", font=(mono_font, 8)
+            self.btn_auto_wrap.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            self._add_tooltip(
+                self.btn_auto, "Auto-unload Ollama model when GPU stays <5% idle (cycles Off / 1m / 2m / 5m)"
             )
-            self.btn_notify.pack(side="right", fill="x", expand=True)
+            self.btn_notify_wrap, self.btn_notify = self._make_bordered_btn(
+                self.grow, "", self._on_toggle_notify, (mono_font, 8), padx=6, pady=3
+            )
+            self.btn_notify_wrap.pack(side="right", fill="x", expand=True)
+            self._add_tooltip(self.btn_notify, "Visual & desktop alerts on VRAM >90%, GTT/Shared spillover, or high temp")
             self._sync_guardrail_buttons()
+
+            # Bind full-surface dragging across all passive card & pill widgets
+            for w in (
+                self.outer,
+                self.rim,
+                self.pill_frame,
+                self.pill_readout,
+                self.lbl_pill_dot,
+                self.lbl_pill_vram,
+                self.lbl_pill_meta,
+                self.body,
+                self.sec_hdr,
+                self.lbl_dot,
+                self.lbl_brand,
+                self.lbl_alert_chip,
+                self.sec_hw,
+                self.hw_left,
+                self.lbl_gpu_name,
+                self.lbl_gpu_dot,
+                self.lbl_gpu_cap,
+                self.lbl_sensors,
+                self.sec_vram,
+                self.vrow,
+                self.vram_left,
+                self.lbl_vram_used,
+                self.lbl_vram_tot,
+                self.lbl_vram_pct,
+                self.lbl_vram_bar_img,
+                self.split_row,
+                self.lbl_dot_llm,
+                self.lbl_txt_llm,
+                self.lbl_val_llm,
+                self.lbl_dot_oth,
+                self.lbl_txt_oth,
+                self.lbl_val_oth,
+                self.lbl_val_free,
+                self.lbl_spark_img,
+                self.mem_row,
+                self.gtt_box,
+                self.lbl_gtt_key,
+                self.lbl_gtt_val,
+                self.lbl_mem_dot,
+                self.ram_box,
+                self.lbl_ram_key,
+                self.lbl_ram_val,
+                self.sec_ol,
+                self.ol_left,
+                self.lbl_ol_dot,
+                self.lbl_ol_name,
+                self.lbl_ol_meta,
+                self.lbl_ol_idle,
+                self.sec_tel,
+                self.srow,
+                self.sweet_wrap,
+                self.sweet_pill,
+                self.lbl_sweet_star,
+                self.lbl_sweet_title,
+                self.lbl_sweet_ctx,
+                self.lbl_sweet_gen,
+                self.lbl_step,
+            ):
+                self._bind_drag(w)
+            for cell_f, key_l, val_row, num_l, unit_l in self.stat_cells:
+                for w in (cell_f, key_l, val_row, num_l, unit_l):
+                    self._bind_drag(w)
+
+        def _add_vdiv(self, parent: tk.Frame) -> None:
+            d = tk.Frame(parent, width=1)
+            d.pack(side="left", fill="y", pady=2)
+            self.stat_vdivs.append(d)
+
+        def _make_stat_cell(self, parent: tk.Frame, title: str, pad_left: int) -> tuple[tk.Label, tk.Label]:
+            cell = tk.Frame(parent, padx=0, pady=1)
+            cell.pack(side="left", fill="x", expand=True, padx=(pad_left, 6))
+            k = tk.Label(cell, text=title, anchor="w", font=(mono_font, 8, "bold"))
+            k.pack(fill="x")
+            val_row = tk.Frame(cell)
+            val_row.pack(fill="x", pady=(2, 0))
+            num = tk.Label(val_row, text="-", anchor="w", font=(mono_font, 11, "bold"))
+            num.pack(side="left", anchor="s")
+            unit = tk.Label(val_row, text="", anchor="w", font=(mono_font, 8))
+            unit.pack(side="left", anchor="s", padx=(3, 0), pady=(0, 1))
+            self.stat_cells.append((cell, k, val_row, num, unit))
+            return num, unit
+
+        def _set_stat_pair(self, pair: tuple[tk.Label, tk.Label], raw_str: str) -> None:
+            num_lbl, unit_lbl = pair
+            p = self._pal
+            if not raw_str or raw_str == "-":
+                num_lbl.configure(text="-", fg=p["text_mut"])
+                unit_lbl.configure(text="", fg=p["text_sec"])
+                return
+            parts = raw_str.split(" ", 1)
+            num_lbl.configure(text=parts[0], fg=p["text_pri"])
+            unit_lbl.configure(text=parts[1] if len(parts) > 1 else "", fg=p["text_sec"])
+
+        def _update_gpu_header(self) -> None:
+            g = self.ctrl.gpu
+            if g:
+                self.lbl_gpu_name.configure(text=short_gpu_name(g.name))
+                self.lbl_gpu_dot.configure(text=" · ")
+                self.lbl_gpu_cap.configure(text=f"{g.vram_total / GIB:.0f}G")
+            else:
+                self.lbl_gpu_name.configure(text="No GPU sensor")
+                self.lbl_gpu_dot.configure(text="")
+                self.lbl_gpu_cap.configure(text="")
+
+        def _render_ppm_image(self, rgba: bytes, w: int, h: int) -> tk.PhotoImage | None:
+            try:
+                ppm = rgba_to_ppm(rgba, w, h)
+                return tk.PhotoImage(master=self.root, format="ppm", data=ppm)
+            except tk.TclError as exc:
+                logger.debug("PPM PhotoImage render failed: %s", exc)
+                return None
+
+        def _update_graphics_images(self, pct: float, llm_pct: float, alert_level: str) -> None:
+            bar_rgba = render_vram_bar_rgba(self._bar_w, self._bar_h, pct, llm_pct=llm_pct, theme=self.theme)
+            bar_img = self._render_ppm_image(bar_rgba, self._bar_w, self._bar_h)
+            if bar_img is not None:
+                self._img_vram_bar = bar_img
+                self.lbl_vram_bar_img.configure(image=bar_img)
+
+            pts = list(self.spark_pts) if self.spark_pts else [0.0, 0.0]
+            spark_rgba = render_sparkline_rgba(self._spark_w, self._spark_h, pts, alert_level=alert_level, theme=self.theme)
+            spark_img = self._render_ppm_image(spark_rgba, self._spark_w, self._spark_h)
+            if spark_img is not None:
+                self._img_spark = spark_img
+                self.lbl_spark_img.configure(image=spark_img)
 
         def _apply_theme(self) -> None:
             p = self._pal
-            self.root.configure(bg=p["border_out"])
-            self.outer.configure(bg=p["border_out"])
+            self.root.configure(bg=p["border_strong"])
+            self.outer.configure(bg=p["border_strong"])
             if self._last_alert_level == "ok":
-                self.rim.configure(bg=p["border_in"])
+                self.rim.configure(bg=p["panel"], padx=0, pady=0)
 
+            # Style ttk.Combobox + its Tk dropdown Listbox (critical on Windows Dark mode)
             self.style.configure(
                 "TCombobox",
-                fieldbackground=p["box_bg"],
-                background=p["ctrl_bg"],
-                foreground=p["text"],
-                arrowcolor=p["muted"],
-                bordercolor=p["border_in"],
-                lightcolor=p["border_in"],
-                darkcolor=p["border_in"],
+                fieldbackground=p["input"],
+                background=p["control"],
+                foreground=p["text_pri"],
+                arrowcolor=p["text_sec"],
+                bordercolor=p["border"],
+                lightcolor=p["border"],
+                darkcolor=p["border"],
+                padding=3,
             )
             self.style.map(
                 "TCombobox",
-                fieldbackground=[("readonly", p["box_bg"])],
-                foreground=[("readonly", p["text"])],
-                selectbackground=[("readonly", p["accent"])],
-                selectforeground=[("readonly", "#ffffff")],
+                fieldbackground=[("readonly", p["input"])],
+                foreground=[("readonly", p["text_pri"])],
+                selectbackground=[("readonly", p["input"])],
+                selectforeground=[("readonly", p["text_pri"])],
+                bordercolor=[("focus", p["accent"]), ("hover", p["border_strong"])],
             )
+            self.root.option_add("*TCombobox*Listbox.background", p["input"])
+            self.root.option_add("*TCombobox*Listbox.foreground", p["text_pri"])
+            self.root.option_add("*TCombobox*Listbox.selectBackground", p["sel_bg"])
+            self.root.option_add("*TCombobox*Listbox.selectForeground", p["text_pri"])
 
-            self.pill_frame.configure(bg=p["bg"])
-            self.lbl_pill_dot.configure(bg=p["bg"])
-            self.lbl_pill_text.configure(bg=p["bg"], fg=p["text"])
-            self.btn_pill_expand.configure(bg=p["bg"], fg=p["muted"], activebackground=p["hover_bg"], activeforeground=p["text"])
+            # Pill
+            self.pill_frame.configure(bg=p["panel"])
+            self.pill_readout.configure(bg=p["panel"])
+            self.lbl_pill_dot.configure(bg=p["panel"])
+            self.lbl_pill_vram.configure(bg=p["panel"], fg=p["text_pri"])
+            self.lbl_pill_meta.configure(bg=p["panel"], fg=p["text_sec"])
+            self.btn_pill_expand.configure(bg=p["panel"], fg=p["text_mut"], activebackground=p["hover"], activeforeground=p["text_pri"])
             self.btn_pill_eject.configure(
-                bg=p["bg"], fg=p["warn"], disabledforeground=p["dim"], activebackground=p["hover_bg"], activeforeground=p["warn"]
+                bg=p["panel"], fg=p["text_sec"], disabledforeground=p["text_mut"], activebackground=p["hover"], activeforeground=p["text_pri"]
             )
 
-            self.body.configure(bg=p["bg"])
-            self.top_bar.configure(bg=p["bg"])
-            self.lbl_dot.configure(bg=p["bg"])
-            self.lbl_brand.configure(bg=p["bg"], fg=p["subtext"])
-            self.lbl_alert_chip.configure(bg=p["bg"])
-            for b in self.header_buttons:
-                fg = p["accent"] if (b is self.btn_pin and self.pinned) else p["dim"]
-                b.configure(bg=p["bg"], fg=fg, activebackground=p["hover_bg"], activeforeground=p["text"])
+            # Card bands & dividers
+            self.body.configure(bg=p["panel"])
+            for d in self.dividers:
+                d.configure(bg=p["border"])
 
-            self.sep_top.configure(bg=p["border_in"])
-            self.gpu_row.configure(bg=p["bg"])
-            self.lbl_gpu.configure(bg=p["bg"], fg=p["subtext"])
-            self.lbl_sensors.configure(bg=p["bg"], fg=p["accent"])
+            # Header
+            self.sec_hdr.configure(bg=p["panel"])
+            self.lbl_dot.configure(bg=p["panel"])
+            self.lbl_brand.configure(bg=p["panel"], fg=p["text_pri"])
+            for key, b in self.header_buttons:
+                fg = p["accent"] if (key == "pin" and self.pinned) else p["text_mut"]
+                abg = p["danger_bg"] if key == "close" else p["hover"]
+                afg = p["danger"] if key == "close" else p["text_pri"]
+                b.configure(bg=p["panel"], fg=fg, activebackground=abg, activeforeground=afg)
 
-            self.vrow.configure(bg=p["bg"])
-            self.lbl_vram.configure(bg=p["bg"], fg=p["text"])
-            self.lbl_vram_pct.configure(bg=p["bg"], fg=p["text"])
+            # Hardware row
+            self.sec_hw.configure(bg=p["panel"])
+            self.hw_left.configure(bg=p["panel"])
+            self.lbl_gpu_name.configure(bg=p["panel"], fg=p["text_pri"])
+            self.lbl_gpu_dot.configure(bg=p["panel"], fg=p["text_mut"])
+            self.lbl_gpu_cap.configure(bg=p["panel"], fg=p["text_sec"])
+            self.lbl_sensors.configure(bg=p["panel"], fg=p["text_sec"])
 
-            self.vram_canvas.configure(bg=p["ctrl_bg"], highlightbackground=p["border_in"])
-            self.vram_canvas.itemconfigure(self.vram_rect_llm, fill=p["llm_bar"])
-            self.vram_canvas.itemconfigure(self.vram_rect_other, fill=p["bad"])
-            self.lbl_vram_split.configure(bg=p["bg"], fg=p["muted"])
+            # Hero VRAM block
+            self.sec_vram.configure(bg=p["panel"])
+            self.vrow.configure(bg=p["panel"])
+            self.vram_left.configure(bg=p["panel"])
+            self.lbl_vram_used.configure(bg=p["panel"], fg=p["text_pri"])
+            self.lbl_vram_tot.configure(bg=p["panel"], fg=p["text_sec"])
+            self.lbl_vram_pct.configure(bg=p["panel"], fg=p["text_pri"])
+            self.lbl_vram_bar_img.configure(bg=p["panel"])
+            self.split_row.configure(bg=p["panel"])
+            self.lbl_dot_llm.configure(bg=p["panel"], fg=p["llm_dot"])
+            self.lbl_txt_llm.configure(bg=p["panel"], fg=p["text_sec"])
+            self.lbl_val_llm.configure(bg=p["panel"], fg=p["text_pri"])
+            self.lbl_dot_oth.configure(bg=p["panel"], fg=p["other_dot"])
+            self.lbl_txt_oth.configure(bg=p["panel"], fg=p["text_sec"])
+            self.lbl_val_oth.configure(bg=p["panel"], fg=p["text_pri"])
+            self.lbl_val_free.configure(bg=p["panel"], fg=p["text_mut"])
+            self.lbl_spark_img.configure(bg=p["panel"])
 
-            self.spark_canvas.configure(bg=p["drawer_bg"], highlightbackground=p["border_in"])
-            self.lbl_mem2.configure(bg=p["bg"], fg=p["muted"])
+            self.mem_row.configure(bg=p["panel"])
+            self.gtt_box.configure(bg=p["panel"])
+            self.lbl_gtt_key.configure(bg=p["panel"], fg=p["text_sec"])
+            self.lbl_gtt_val.configure(bg=p["panel"], fg=p["text_pri"])
+            self.lbl_mem_dot.configure(bg=p["panel"], fg=p["text_mut"])
+            self.ram_box.configure(bg=p["panel"])
+            self.lbl_ram_key.configure(bg=p["panel"], fg=p["text_sec"])
+            self.lbl_ram_val.configure(bg=p["panel"], fg=p["text_pri"])
 
-            self.lrow.configure(bg=p["ol_bg"], highlightbackground=p["border_in"])
-            self.lbl_loaded.configure(bg=p["ol_bg"], fg=p["dim"])
+            # Ollama strip
+            self.sec_ol.configure(bg=p["ol_bg"])
+            self.ol_left.configure(bg=p["ol_bg"])
+            self.lbl_ol_dot.configure(bg=p["ol_bg"])
+            self.lbl_ol_name.configure(bg=p["ol_bg"], fg=p["text_mut"])
+            self.lbl_ol_meta.configure(bg=p["ol_bg"], fg=p["text_sec"])
+            self.lbl_ol_idle.configure(bg=p["ol_bg"], fg=p["accent"])
             self.btn_eject.configure(
-                bg=p["ol_bg"], fg=p["warn"], disabledforeground=p["dim"], activebackground=p["hover_bg"], activeforeground=p["warn"]
+                bg=p["ol_bg"], fg=p["text_sec"], disabledforeground=p["text_mut"], activebackground=p["hover"], activeforeground=p["text_pri"]
             )
 
-            self.srow.configure(bg=p["bg"])
-            for sf, stitle, sval, role in self.stat_frames:
-                sf.configure(bg=p["bg"])
-                stitle.configure(bg=p["bg"], fg=p["dim"])
-                sval.configure(bg=p["bg"], fg=p[role])
+            # Telemetry strip + Sweet Spot pill
+            self.sec_tel.configure(bg=p["panel"])
+            self.srow.configure(bg=p["panel"])
+            for d in self.stat_vdivs:
+                d.configure(bg=p["border"])
+            for cell_f, key_l, val_row, num_l, unit_l in self.stat_cells:
+                cell_f.configure(bg=p["panel"])
+                key_l.configure(bg=p["panel"], fg=p["text_sec"])
+                val_row.configure(bg=p["panel"])
+                num_l.configure(bg=p["panel"], fg=p["text_mut"] if num_l["text"] == "-" else p["text_pri"])
+                unit_l.configure(bg=p["panel"], fg=p["text_sec"])
 
-            self.frow.configure(bg=p["bg"])
-            self.lbl_sweet.configure(bg=p["bg"], fg=p["text"])
-            self.lbl_step.configure(bg=p["bg"], fg=p["muted"])
+            self.sweet_wrap.configure(bg=p["border_subtle"])
+            self.sweet_pill.configure(bg=p["control"])
+            self.lbl_sweet_star.configure(bg=p["control"], fg=p["text_pri"])
+            self.lbl_sweet_title.configure(bg=p["control"], fg=p["text_pri"] if self.active_report else p["text_mut"])
+            self.lbl_sweet_ctx.configure(bg=p["control"], fg=p["text_sec"])
+            self.lbl_sweet_gen.configure(bg=p["control"], fg=p["text_pri"])
+            self.lbl_step.configure(bg=p["control"], fg=p["text_mut"])
 
-            self.drawer.configure(bg=p["drawer_bg"])
-            self.urow.configure(bg=p["drawer_bg"])
-            self.ent_url.configure(bg=p["box_bg"], fg=p["text"], insertbackground=p["accent"])
-            self.btn_url_apply.configure(bg=p["box_bg"], fg=p["text"], activebackground=p["hover_bg"], activeforeground=p["text"])
-            self.r1.configure(bg=p["drawer_bg"])
-            self.btn_gguf.configure(bg=p["box_bg"], fg=p["muted"], activebackground=p["hover_bg"], activeforeground=p["text"])
-            self.r2.configure(bg=p["drawer_bg"])
-            self.btn_start.configure(bg=p["cta_bg"], fg=p["cta_fg"], activebackground=p["accent"], activeforeground="#ffffff")
-            self.btn_max.configure(bg=p["ctrl_bg"], fg=p["accent"], activebackground=p["hover_bg"], activeforeground=p["accent"])
-            self.btn_stop.configure(bg=p["bad"], fg="#ffffff", activebackground=p["bad_pulse"], activeforeground="#ffffff")
-            self.btn_md.configure(bg=p["box_bg"], fg=p["text"], activebackground=p["hover_bg"], activeforeground=p["text"])
+            # Recessed Drawer
+            self.drawer.configure(bg=p["canvas"])
+            self.urow.configure(bg=p["canvas"])
+            self.url_wrap.configure(bg=p["border"])
+            self.ent_url.configure(bg=p["input"], fg=p["text_pri"], insertbackground=p["accent"], selectbackground=p["sel_bg"])
+            self.btn_url_wrap.configure(bg=p["border"])
+            self.btn_url_apply.configure(bg=p["control"], fg=p["text_sec"], activebackground=p["hover"], activeforeground=p["text_pri"])
 
-            self.cmd_row.configure(bg=p["box_bg"])
-            self.lbl_cmd.configure(bg=p["box_bg"], fg=p["muted"])
-            self.btn_copy_cmd.configure(bg=p["ctrl_bg"], fg=p["accent"], activebackground=p["hover_bg"], activeforeground=p["accent"])
+            self.r1.configure(bg=p["canvas"])
+            self.btn_gguf_wrap.configure(bg=p["border"])
+            self.btn_gguf.configure(bg=p["control"], fg=p["text_sec"], activebackground=p["hover"], activeforeground=p["text_pri"])
 
-            self.lbl_table.configure(bg=p["box_bg"], fg=p["text"])
-            self.pbox.configure(bg=p["box_bg"])
-            self.lbl_procs_hdr.configure(bg=p["box_bg"], fg=p["dim"])
-            self.lbl_procs.configure(bg=p["box_bg"], fg=p["muted"])
-            self.grow.configure(bg=p["drawer_bg"])
-            self.btn_auto.configure(bg=p["box_bg"], activebackground=p["hover_bg"])
-            self.btn_notify.configure(bg=p["box_bg"], activebackground=p["hover_bg"])
+            self.r2.configure(bg=p["canvas"])
+            self.btn_start.configure(bg=p["cta_bg"], fg=p["cta_fg"], activebackground=p["cta_hover"], activeforeground=p["cta_fg"])
+            self.btn_max_wrap.configure(bg=p["border"])
+            self.btn_max.configure(bg=p["control"], fg=p["accent"], activebackground=p["accent_soft"], activeforeground=p["accent"])
+            self.btn_stop_wrap.configure(bg=p["danger"])
+            self.btn_stop.configure(bg=p["danger_bg"], fg=p["danger"], activebackground=p["danger"], activeforeground="#ffffff")
+            self.btn_md_wrap.configure(bg=p["border"])
+            self.btn_md.configure(bg=p["control"], fg=p["text_sec"], activebackground=p["hover"], activeforeground=p["text_pri"])
+
+            self.cmd_wrap.configure(bg=p["border"])
+            self.cmd_row.configure(bg=p["input"])
+            self.lbl_cmd.configure(bg=p["input"], fg=p["text_sec"])
+            self.btn_copy_wrap.configure(bg=p["border"])
+            self.btn_copy_cmd.configure(bg=p["control"], fg=p["text_sec"], activebackground=p["hover"], activeforeground=p["text_pri"])
+
+            self.txt_table.configure(bg=p["canvas"], fg=p["text_pri"], selectbackground=p["sel_bg"])
+            self._configure_table_tags()
+
+            self.pbox_wrap.configure(bg=p["border"])
+            self.pbox.configure(bg=p["input"])
+            self.pbox_hdr.configure(bg=p["input"])
+            self.lbl_procs_hdr.configure(bg=p["input"], fg=p["text_mut"])
+            self.btn_procs_refresh.configure(bg=p["input"], fg=p["text_mut"], activebackground=p["hover"], activeforeground=p["text_pri"])
+            self.txt_procs.configure(bg=p["input"], fg=p["text_pri"], selectbackground=p["sel_bg"])
+            self._configure_procs_tags()
+
+            self.grow.configure(bg=p["canvas"])
             self._sync_guardrail_buttons()
-            self._draw_sparkline(self._last_alert_level)
+
+            if self.active_report is not None:
+                self._render_active_report_widgets()
+            self._update_graphics_images(self.spark_pts[-1] if self.spark_pts else 0.0, 0.0, self._last_alert_level)
+
+        def _configure_table_tags(self) -> None:
+            p = self._pal
+            self.txt_table.tag_configure("hdr", foreground=p["text_sec"])
+            self.txt_table.tag_configure("ctx", foreground=p["text_sec"])
+            self.txt_table.tag_configure("pri", foreground=p["text_pri"])
+            self.txt_table.tag_configure("pri_b", foreground=p["text_pri"], font=(mono_font, 8, "bold"))
+            self.txt_table.tag_configure("sec", foreground=p["text_sec"])
+            self.txt_table.tag_configure("blue_b", foreground=p["accent"], font=(mono_font, 8, "bold"))
+            self.txt_table.tag_configure("ok_b", foreground=p["ok"], font=(mono_font, 8, "bold"))
+            self.txt_table.tag_configure("warn_b", foreground=p["warn"], font=(mono_font, 8, "bold"))
+            self.txt_table.tag_configure("bad", foreground=p["danger"])
+            self.txt_table.tag_configure("bad_b", foreground=p["danger"], font=(mono_font, 8, "bold"))
+            self.txt_table.tag_configure("skip", foreground=p["text_mut"])
+            self.txt_table.tag_configure("sweet_bg", background=p["row_hl"])
+
+        def _configure_procs_tags(self) -> None:
+            p = self._pal
+            self.txt_procs.tag_configure("muted", foreground=p["text_mut"])
+            self.txt_procs.tag_configure("name", foreground=p["text_pri"])
+            self.txt_procs.tag_configure("mem_blue", foreground=p["accent"], font=(mono_font, 8, "bold"))
+            self.txt_procs.tag_configure("mem_red", foreground=p["danger"], font=(mono_font, 8, "bold"))
+            self.txt_procs.tag_configure("mem_sec", foreground=p["text_sec"], font=(mono_font, 8, "bold"))
+
+        def _set_table_plain(self, text: str, tag: str = "sec") -> None:
+            lines = text.splitlines() or [""]
+            self.txt_table.configure(state="normal", height=min(8, max(1, len(lines))))
+            self.txt_table.delete("1.0", "end")
+            self.txt_table.insert("end", text, tag)
+            self.txt_table.configure(state="disabled")
+
+        def _render_results_table(self, results: list[dict[str, Any]], sweet_spot: dict[str, Any] | None) -> None:
+            if not results:
+                self._set_table_plain("No measurements yet.")
+                return
+            self.txt_table.configure(state="normal", height=min(10, max(2, len(results) + 1)))
+            self.txt_table.delete("1.0", "end")
+            self.txt_table.insert("end", "CTX     PEAK  PREFILL   GEN  STATUS", "hdr")
+            for r in results:
+                self.txt_table.insert("end", "\n")
+                c = f"{int(r['context']):<6d}"
+                pk_gb = (r["peak_vram_bytes"] / GIB) if r.get("peak_vram_bytes") else None
+                pk = f"{pk_gb:.1f}G".rjust(5) if pk_gb is not None else "    -"
+                pf = f"{r['prefill_tps']:.0f}".rjust(7) if r.get("prefill_tps") else "      -"
+                gn = f"{r['gen_tps']:.1f}".rjust(5) if r.get("gen_tps") else "    -"
+                st = str(r.get("status") or "-")
+                is_sweet = bool(sweet_spot and r.get("context") == sweet_spot.get("context") and st == "OK")
+
+                if is_sweet:
+                    self.txt_table.insert("end", f"{c} ", ("pri_b", "sweet_bg"))
+                    self.txt_table.insert("end", f"{pk}  ", ("pri_b", "sweet_bg"))
+                    self.txt_table.insert("end", f"{pf} ", ("pri", "sweet_bg"))
+                    self.txt_table.insert("end", f"{gn}  ", ("blue_b", "sweet_bg"))
+                    self.txt_table.insert("end", "OK ★  ", ("ok_b", "sweet_bg"))
+                elif st == "OK":
+                    self.txt_table.insert("end", f"{c} ", "ctx")
+                    self.txt_table.insert("end", f"{pk}  ", "pri")
+                    self.txt_table.insert("end", f"{pf} ", "sec")
+                    self.txt_table.insert("end", f"{gn}  ", "pri")
+                    self.txt_table.insert("end", "OK", "ok_b")
+                elif st in ("SPILL", "CPU_SPLIT", "CAPPED", "TRUNCATED"):
+                    self.txt_table.insert("end", f"{c} ", "ctx")
+                    self.txt_table.insert("end", f"{pk}  ", "pri")
+                    self.txt_table.insert("end", f"{pf} {gn}  ", "sec")
+                    self.txt_table.insert("end", st, "warn_b")
+                elif st == "SKIPPED":
+                    self.txt_table.insert("end", f"{c} {pk}  {pf} {gn}  SKIPPED", "skip")
+                else:
+                    self.txt_table.insert("end", f"{c} ", "ctx")
+                    self.txt_table.insert("end", f"{pk}  ", "bad")
+                    self.txt_table.insert("end", f"{pf} {gn}  ", "sec")
+                    self.txt_table.insert("end", st, "bad_b")
+            self.txt_table.configure(state="disabled")
+
+        def _render_procs_widget(self, procs: list[VramProcess]) -> None:
+            self.txt_procs.configure(state="normal", height=max(1, min(6, len(procs))))
+            self.txt_procs.delete("1.0", "end")
+            if not procs:
+                self.txt_procs.insert("end", "No active GPU processes detected.", "muted")
+                self.txt_procs.configure(state="disabled")
+                return
+            for i, proc in enumerate(procs):
+                if i > 0:
+                    self.txt_procs.insert("end", "\n")
+                name_col = f"{proc.name[:19]:<19s} "
+                pid_col = f"#{proc.pid:<6d} " if proc.pid > 0 else "ollama  "
+                mem_col = _fmt_proc_mem(proc.vram_bytes).rjust(6)
+                mem_tag = "mem_red" if proc.vram_bytes >= 12 * GIB else ("mem_blue" if proc.vram_bytes >= 1 * GIB else "mem_sec")
+                self.txt_procs.insert("end", name_col, "name")
+                self.txt_procs.insert("end", pid_col, "muted")
+                self.txt_procs.insert("end", mem_col, mem_tag)
+            self.txt_procs.configure(state="disabled")
 
         def _focus_entry(self, _ev: Any) -> None:
             try:
@@ -632,30 +1357,49 @@ def run_tk_hud(
             except tk.TclError:
                 pass
 
-        def _gpu_header_text(self) -> str:
-            g = self.ctrl.gpu
-            return f"{short_gpu_name(g.name)} · {g.vram_total / GIB:.0f}G" if g else "No GPU sensor"
-
-        def _stat_box(self, parent: tk.Frame, title: str, accent_role: str) -> tk.Label:
-            f = tk.Frame(parent, padx=5, pady=2)
-            f.pack(side="left", fill="x", expand=True)
-            t = tk.Label(f, text=title, anchor="w", font=(mono_font, 7, "bold"))
-            t.pack(fill="x")
-            v = tk.Label(f, text="-", anchor="w", font=(mono_font, 9, "bold"))
-            v.pack(fill="x")
-            self.stat_frames.append((f, t, v, accent_role))
-            return v
-
         def _sync_guardrail_buttons(self) -> None:
             p = self._pal
             if self.auto_unload_sec > 0:
-                self.btn_auto.configure(text=f"Auto-Unload: {self.auto_unload_sec // 60}m", fg=p["accent"])
+                self.btn_auto_wrap.configure(bg=p["accent_bdr"])
+                self.btn_auto.configure(
+                    text=f"Auto-Unload: {self.auto_unload_sec // 60}m",
+                    bg=p["accent_soft"],
+                    fg=p["accent"],
+                    activebackground=p["accent_soft"],
+                    activeforeground=p["accent"],
+                    font=(mono_font, 8, "bold"),
+                )
             else:
-                self.btn_auto.configure(text="Auto-Unload: Off", fg=p["muted"])
+                self.btn_auto_wrap.configure(bg=p["border"])
+                self.btn_auto.configure(
+                    text="Auto-Unload: Off",
+                    bg=p["control"],
+                    fg=p["text_sec"],
+                    activebackground=p["hover"],
+                    activeforeground=p["text_pri"],
+                    font=(mono_font, 8),
+                )
+
             if self.notify_enabled:
-                self.btn_notify.configure(text="Alerts: On", fg=p["accent"])
+                self.btn_notify_wrap.configure(bg=p["accent_bdr"])
+                self.btn_notify.configure(
+                    text="Spill Alerts: On",
+                    bg=p["accent_soft"],
+                    fg=p["accent"],
+                    activebackground=p["accent_soft"],
+                    activeforeground=p["accent"],
+                    font=(mono_font, 8, "bold"),
+                )
             else:
-                self.btn_notify.configure(text="Alerts: Off", fg=p["muted"])
+                self.btn_notify_wrap.configure(bg=p["border"])
+                self.btn_notify.configure(
+                    text="Spill Alerts: Off",
+                    bg=p["control"],
+                    fg=p["text_sec"],
+                    activebackground=p["hover"],
+                    activeforeground=p["text_pri"],
+                    font=(mono_font, 8),
+                )
 
         def _toggle_theme(self) -> None:
             self.theme = "light" if self.theme == "dark" else "dark"
@@ -675,7 +1419,25 @@ def run_tk_hud(
             self._sync_guardrail_buttons()
             self._persist()
 
-        def _sync_mode_visibility(self) -> None:
+        def _refit_window(self, preserve_pos: bool = True) -> None:
+            cur_x = self.root.winfo_x()
+            cur_y = self.root.winfo_y()
+            self.root.geometry("")
+            self.root.update_idletasks()
+            if preserve_pos:
+                cx, cy = clamp_position(
+                    cur_x,
+                    cur_y,
+                    max(self.root.winfo_reqwidth(), 220),
+                    max(self.root.winfo_reqheight(), 36),
+                    0,
+                    0,
+                    self.root.winfo_screenwidth(),
+                    self.root.winfo_screenheight(),
+                )
+                self.root.geometry(f"+{cx}+{cy}")
+
+        def _sync_mode_visibility(self, preserve_pos: bool = True) -> None:
             if self.pill_mode:
                 self.body.pack_forget()
                 self.pill_frame.pack(fill="both", expand=True)
@@ -684,17 +1446,20 @@ def run_tk_hud(
                 self.pill_frame.pack_forget()
                 self.body.pack(fill="both", expand=True)
                 if self.expanded:
-                    self.drawer.pack(fill="x", pady=(6, 0))
+                    self.drawer_div.pack(fill="x")
+                    self.drawer.pack(fill="x")
                     self.btn_expand.configure(text="▴")
                     self.ctrl.set_processes_polling(True)
                 else:
                     self.drawer.pack_forget()
+                    self.drawer_div.pack_forget()
                     self.btn_expand.configure(text="▾")
                     self.ctrl.set_processes_polling(False)
+            self._refit_window(preserve_pos=preserve_pos)
 
         def _toggle_pill(self) -> None:
             self.pill_mode = not self.pill_mode
-            self._sync_mode_visibility()
+            self._sync_mode_visibility(preserve_pos=True)
             self._persist()
 
         def _start_drag(self, ev: Any) -> None:
@@ -709,23 +1474,23 @@ def run_tk_hud(
         def _snap_corner(self, side: str) -> None:
             self.root.update_idletasks()
             sw = self.root.winfo_screenwidth()
-            w = max(self.root.winfo_width(), self.root.winfo_reqwidth(), 336)
-            x = 16 if side == "left" else max(16, sw - w - 16)
-            self.root.geometry(f"+{x}+24")
+            w = max(self.root.winfo_width(), self.root.winfo_reqwidth(), 356)
+            x = 14 if side == "left" else max(14, sw - w - 14)
+            self.root.geometry(f"+{x}+20")
             self._persist()
 
         def _toggle_pin(self) -> None:
             self.pinned = not self.pinned
             self.root.attributes("-topmost", self.pinned)
             p = self._pal
-            self.btn_pin.configure(fg=p["accent"] if self.pinned else p["dim"])
+            self.btn_pin.configure(fg=p["accent"] if self.pinned else p["text_mut"])
             self._persist()
 
         def _toggle_drawer(self) -> None:
             self.expanded = not self.expanded
             if self.expanded:
                 self.ctrl.refresh_processes_now_async()
-            self._sync_mode_visibility()
+            self._sync_mode_visibility(preserve_pos=True)
             self._persist()
 
         def _persist(self) -> None:
@@ -756,9 +1521,14 @@ def run_tk_hud(
             self._trigger_model_refresh()
 
         def _on_gpu_changed(self, _ev: Any) -> None:
-            self.ctrl.set_gpu_by_id(self.gpu_var.get())
-            self.lbl_gpu.configure(text=self._gpu_header_text())
+            gid = self._gpu_label_to_id.get(self.gpu_var.get(), self.gpu_var.get())
+            self.ctrl.set_gpu_by_id(gid)
+            self._update_gpu_header()
             self.ctrl.refresh_processes_now_async()
+
+        def _on_model_changed(self, _ev: Any) -> None:
+            if not (self.model_var.get() or "").startswith("[GGUF] "):
+                self.selected_gguf = None
 
         def _on_pick_gguf(self) -> None:
             path = filedialog.askopenfilename(
@@ -788,27 +1558,43 @@ def run_tk_hud(
             if self.ctrl.unload_models_async(
                 lambda m: self._schedule_ui(lambda models=m: self._render_loaded(models, None))
             ):
+                p = self._pal
                 self.btn_eject.configure(state="disabled")
                 self.btn_pill_eject.configure(state="disabled")
-                self.lbl_loaded.configure(text="Unloading VRAM...", fg=self._pal["warn"])
+                self.lbl_ol_dot.configure(text="")
+                self.lbl_ol_name.configure(text="Unloading VRAM...", fg=p["warn"], font=(mono_font, 9))
+                self.lbl_ol_meta.configure(text="")
+                self.lbl_ol_idle.configure(text="")
 
         def _render_loaded(self, models: list[dict[str, Any]], idle_rem: int | None) -> None:
             if not self._alive:
                 return
             p = self._pal
             if not models:
-                self.lbl_loaded.configure(text="VRAM idle · no loaded Ollama model", fg=p["dim"])
+                self.lbl_ol_dot.configure(text="")
+                self.lbl_ol_name.configure(text="VRAM idle · no loaded Ollama model", fg=p["text_mut"], font=(mono_font, 9))
+                self.lbl_ol_meta.configure(text="")
+                self.lbl_ol_idle.configure(text="")
                 self.btn_eject.configure(state="disabled")
                 self.btn_pill_eject.configure(state="disabled")
                 return
             m = models[0]
+            extra = f" +{len(models) - 1}" if len(models) > 1 else ""
             gb = m["size_vram_bytes"] / GIB
             pct = m["gpu_pct"]
-            idle_tag = f" · {idle_rem // 60}:{idle_rem % 60:02d}" if idle_rem is not None else ""
             if pct < 98.0:
-                self.lbl_loaded.configure(text=f"! {m['name']} · {pct:.0f}% GPU · {gb:.1f}G{idle_tag}", fg=p["warn"])
+                self.lbl_ol_dot.configure(text="⚠ ", fg=p["warn"])
+                self.lbl_ol_name.configure(text=f"{m['name']}{extra}", fg=p["text_pri"], font=(mono_font, 9, "bold"))
+                self.lbl_ol_meta.configure(text=f" · {pct:.0f}% GPU · {gb:.1f}G", fg=p["warn"])
             else:
-                self.lbl_loaded.configure(text=f"● {m['name']} · 100% GPU · {gb:.1f}G{idle_tag}", fg=p["ok"])
+                self.lbl_ol_dot.configure(text="● ", fg=p["ok"])
+                self.lbl_ol_name.configure(text=f"{m['name']}{extra}", fg=p["text_pri"], font=(mono_font, 9, "bold"))
+                self.lbl_ol_meta.configure(text=f" · 100% GPU · {gb:.1f}G", fg=p["text_sec"])
+            if idle_rem is not None:
+                mm, ss = divmod(idle_rem, 60)
+                self.lbl_ol_idle.configure(text=f" · {mm}:{ss:02d}", fg=p["accent"])
+            else:
+                self.lbl_ol_idle.configure(text="")
             self.btn_eject.configure(state="normal")
             self.btn_pill_eject.configure(state="normal")
 
@@ -844,6 +1630,31 @@ def run_tk_hud(
                     self._apply_report(p)
                     break
 
+        def _render_active_report_widgets(self) -> None:
+            data = self.active_report
+            if not data:
+                return
+            p = self._pal
+            sw = data.get("sweet_spot")
+            results = data.get("results") or []
+            ok_rows = [r for r in results if r.get("status") == "OK"]
+            ref = sw or (ok_rows[-1] if ok_rows else None)
+            if ref:
+                self._set_stat_pair(self.val_prefill, fmt_tps(ref.get("prefill_tps")))
+                self._set_stat_pair(self.val_gen, fmt_tps(ref.get("gen_tps")))
+                self._set_stat_pair(self.val_peak, fmt_gb(ref.get("peak_vram_bytes")))
+            if sw:
+                self.lbl_sweet_star.configure(fg=p["text_pri"])
+                self.lbl_sweet_title.configure(text="Sweet Spot", fg=p["text_pri"], font=(mono_font, 8, "bold"))
+                self.lbl_sweet_ctx.configure(text=f" · ctx={sw['context']} · ", fg=p["text_sec"])
+                self.lbl_sweet_gen.configure(text=fmt_tps(sw.get("gen_tps")), fg=p["text_pri"])
+            else:
+                self.lbl_sweet_star.configure(fg=p["text_mut"])
+                self.lbl_sweet_title.configure(text="No Sweet Spot", fg=p["text_mut"], font=(mono_font, 8))
+                self.lbl_sweet_ctx.configure(text="")
+                self.lbl_sweet_gen.configure(text="")
+            self._render_results_table(results, sw)
+
         def _apply_report(self, path: Path) -> None:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -851,24 +1662,15 @@ def run_tk_hud(
                 logger.debug("Failed loading report %s: %s", path, exc)
                 return
             self.active_report = data
-            sw = data.get("sweet_spot")
-            results = data.get("results") or []
-            ok_rows = [r for r in results if r.get("status") == "OK"]
-            ref = sw or (ok_rows[-1] if ok_rows else None)
-            if ref:
-                self.val_prefill.configure(text=fmt_tps(ref.get("prefill_tps")))
-                self.val_gen.configure(text=fmt_tps(ref.get("gen_tps")))
-                self.val_peak.configure(text=fmt_gb(ref.get("peak_vram_bytes")))
-            self.lbl_sweet.configure(
-                text=f"★ Sweet Spot · ctx={sw['context']} · {fmt_tps(sw.get('gen_tps'))}" if sw else "★ No Sweet Spot"
-            )
-            self.lbl_table.configure(text=format_mini_table(results, sw))
+            self._render_active_report_widgets()
             self.active_cmd = build_recommended_command(data)
             if self.active_cmd:
-                self.lbl_cmd.configure(text=self.active_cmd[:42] + ("…" if len(self.active_cmd) > 42 else ""))
-                self.cmd_row.pack(fill="x", pady=(0, 5), before=self.lbl_table)
+                self.lbl_cmd.configure(text=self.active_cmd[:40] + ("…" if len(self.active_cmd) > 40 else ""))
+                self.cmd_wrap.pack(fill="x", pady=(0, 7), before=self.txt_table)
             else:
-                self.cmd_row.pack_forget()
+                self.cmd_wrap.pack_forget()
+            if self.expanded and not self.pill_mode:
+                self._refit_window(preserve_pos=True)
 
         def _start_bench(self, forced_preset: str | None) -> None:
             model = self.model_var.get() or "qwen3:14b"
@@ -878,51 +1680,24 @@ def run_tk_hud(
                 model=model,
                 preset=preset,
                 gguf_path=gguf,
-                on_table=lambda txt: self._schedule_ui(lambda t=txt: self.lbl_table.configure(text=t)),
+                on_table=lambda txt: self._schedule_ui(lambda t=txt: self._set_table_plain(t, "bad")),
+                on_rows=lambda rows: self._schedule_ui(lambda r=rows: self._render_results_table(r, None)),
                 on_finish=lambda rc, out_p: self._schedule_ui(lambda r=rc, op=out_p: self._on_finished(r, op)),
             )
             if started:
                 self.btn_start.pack_forget()
-                self.btn_max.pack_forget()
-                self.btn_stop.pack(side="left", padx=(0, 4), before=self.cmb_report)
-                self.lbl_table.configure(text=f"Running: {model} ({preset})\n...")
+                self.btn_max_wrap.pack_forget()
+                self.btn_stop_wrap.pack(side="left", padx=(0, 5), fill="y", before=self.cmb_report)
+                self._set_table_plain(f"Running {model} ({preset})...", "blue_b")
 
         def _on_finished(self, _rc: int, out_path: Path) -> None:
             if not self._alive:
                 return
-            self.btn_stop.pack_forget()
-            self.btn_start.pack(side="left", padx=(0, 4), before=self.cmb_report)
-            self.btn_max.pack(side="left", padx=(0, 4), before=self.cmb_report)
+            self.btn_stop_wrap.pack_forget()
+            self.btn_start.pack(side="left", padx=(0, 5), before=self.cmb_report)
+            self.btn_max_wrap.pack(side="left", padx=(0, 5), fill="y", before=self.cmb_report)
             if out_path.is_file():
                 self._load_reports_and_latest(select_name=out_path.name)
-
-        def _draw_sparkline(self, alert_level: str) -> None:
-            p = self._pal
-            c = self.spark_canvas
-            c.delete("all")
-            cw = c.winfo_width()
-            ch = c.winfo_height()
-            if cw <= 10:
-                cw = 304
-            if ch <= 10:
-                ch = 30
-            pts = list(self.spark_pts)
-            if len(pts) < 2:
-                return
-            line_col = p["bad"] if alert_level == "crit" else (p["warn"] if alert_level == "warn" else p["accent"])
-            pad_x, top_pad, bot_pad = 6.0, 5.0, 4.0
-            usable_w = max(10.0, cw - pad_x * 2)
-            usable_h = max(6.0, ch - top_pad - bot_pad)
-            coords: list[float] = []
-            n_seg = len(pts) - 1
-            for i, val in enumerate(pts):
-                x = pad_x + (i / n_seg) * usable_w
-                norm = max(0.0, min(1.0, val / 100.0))
-                y = top_pad + (1.0 - norm) * usable_h
-                coords.extend((x, y))
-            c.create_line(*coords, fill=line_col, width=1.6, smooth=False)
-            tip_x, tip_y = coords[-2], coords[-1]
-            c.create_oval(tip_x - 2.5, tip_y - 2.5, tip_x + 2.5, tip_y + 2.5, fill=line_col, outline="")
 
         def _tick(self) -> None:
             if not self._alive:
@@ -932,19 +1707,24 @@ def run_tk_hud(
             gpu_snap, ram_snap = st.gpu_snap, st.ram_snap
             alert = st.alert
             self._last_alert_level = alert.level
+            self._last_alert_detail = alert.detail
 
-            # Alert border pulse
+            # Alert border pulse & chip
             if alert.level == "crit":
                 self._pulse_phase = not self._pulse_phase
-                self.rim.configure(bg=p["bad_pulse"] if self._pulse_phase else p["bad"])
-                self.lbl_alert_chip.configure(text=f"[{alert.badge}]", fg=p["bad_text"])
+                self.rim.configure(bg=p["danger_pulse"] if self._pulse_phase else p["danger"], padx=2, pady=2)
+                self.alert_chip_wrap.configure(bg=p["danger"])
+                self.lbl_alert_chip.configure(text=alert.badge, bg=p["danger_bg"], fg=p["danger"])
+                self.alert_chip_wrap.pack(side="left", padx=(2, 0))
             elif alert.level == "warn":
                 self._pulse_phase = not self._pulse_phase
-                self.rim.configure(bg=p["warn_pulse"] if self._pulse_phase else p["warn"])
-                self.lbl_alert_chip.configure(text=f"[{alert.badge}]", fg=p["warn"])
+                self.rim.configure(bg=p["warn_pulse"] if self._pulse_phase else p["warn"], padx=2, pady=2)
+                self.alert_chip_wrap.configure(bg=p["warn"])
+                self.lbl_alert_chip.configure(text=alert.badge, bg=p["warn_bg"], fg=p["warn"])
+                self.alert_chip_wrap.pack(side="left", padx=(2, 0))
             else:
-                self.rim.configure(bg=p["border_in"])
-                self.lbl_alert_chip.configure(text="")
+                self.rim.configure(bg=p["panel"], padx=0, pady=0)
+                self.alert_chip_wrap.pack_forget()
 
             used_short = "-"
             temp_short = ""
@@ -954,27 +1734,32 @@ def run_tk_hud(
                 tot_g = gpu_snap.vram_total / GIB
                 pct = (gpu_snap.vram_used / gpu_snap.vram_total) * 100.0
                 used_short = f"{used_g:.1f}/{tot_g:.1f} GB"
-                self.lbl_vram.configure(text=f"{used_g:.2f} / {tot_g:.2f} GB")
-                self.lbl_vram_pct.configure(
-                    text=f"{pct:.1f}%", fg=p["bad"] if pct >= 92 else (p["warn"] if pct >= 85 else p["text"])
-                )
-                cw = self.vram_canvas.winfo_width()
-                if cw <= 10:
-                    cw = 304
+                pct_col = p["danger"] if (pct >= 92 or alert.level == "crit") else (p["warn"] if (pct >= 85 or alert.level == "warn") else p["text_pri"])
+                self.lbl_vram_used.configure(text=f"{used_g:.2f}")
+                self.lbl_vram_tot.configure(text=f"/ {tot_g:.2f} GB")
+                self.lbl_vram_pct.configure(text=f"{pct:.1f}%", fg=pct_col)
+
+                if not self.spark_pts:
+                    self.spark_pts.extend([pct] * 44)
+                else:
+                    self.spark_pts.append(pct)
+
                 ollama_vram = sum(int(m.get("size_vram_bytes") or 0) for m in st.loaded_models)
                 llm_vram = min(gpu_snap.vram_used, ollama_vram)
                 other_vram = max(0, gpu_snap.vram_used - llm_vram)
                 free_vram = max(0, gpu_snap.vram_total - gpu_snap.vram_used)
-                llm_w = int((llm_vram / gpu_snap.vram_total) * cw)
-                tot_w = int((pct / 100.0) * cw)
-                gap = 2 if (llm_w > 1 and tot_w - llm_w > 1) else 0
-                self.vram_canvas.coords(self.vram_rect_llm, 0, 1, llm_w, 9)
-                self.vram_canvas.coords(self.vram_rect_other, min(tot_w, llm_w + gap), 1, tot_w, 9)
-                self.lbl_vram_split.configure(
-                    text=f"Ollama {llm_vram / GIB:.1f}G · Other {other_vram / GIB:.1f}G · Free {free_vram / GIB:.1f}G"
-                )
-                self.spark_pts.append(pct)
-                self._draw_sparkline(alert.level)
+                llm_pct = (llm_vram / gpu_snap.vram_total) * 100.0
+
+                self.lbl_val_llm.configure(text=f"{llm_vram / GIB:.1f}G")
+                self.lbl_val_oth.configure(text=f"{other_vram / GIB:.1f}G")
+                self.lbl_val_free.configure(text=f"· Free {free_vram / GIB:.1f}G")
+
+                alloc_w = self.sec_vram.winfo_width()
+                if alloc_w > 120:
+                    target_w = max(280, alloc_w - 28)
+                    self._bar_w = target_w
+                    self._spark_w = target_w
+                self._update_graphics_images(pct, llm_pct, alert.level)
 
                 sens = []
                 if gpu_snap.temp_c is not None:
@@ -987,33 +1772,44 @@ def run_tk_hud(
                     sens.append(f"{gpu_snap.gpu_util_pct:.0f}%")
                 self.lbl_sensors.configure(text=" · ".join(sens))
 
-            parts = []
             if gpu_snap is not None and gpu_snap.gtt_used is not None:
-                parts.append(f"GTT {gpu_snap.gtt_used / GIB:.2f} GB")
-            if ram_snap is not None:
-                parts.append(f"RAM {ram_snap.used / GIB:.1f}/{ram_snap.total / GIB:.1f} GB")
-            if parts:
-                self.lbl_mem2.configure(text="  ·  ".join(parts))
-
-            pill_parts = [used_short]
-            if temp_short:
-                pill_parts.append(temp_short)
-            if pwr_short:
-                pill_parts.append(pwr_short)
-            if st.loaded_models:
-                pill_parts.append(str(st.loaded_models[0].get("name") or "")[:16])
-            elif alert.level != "ok":
-                pill_parts.append(alert.badge)
+                lbl_shared = "Shared " if (st.gpu and st.gpu.windows_luid is not None) else "GTT "
+                gtt_col = p["warn"] if alert.badge == "SPILLOVER" else p["text_pri"]
+                self.lbl_gtt_key.configure(text=lbl_shared)
+                self.lbl_gtt_val.configure(text=f"{gpu_snap.gtt_used / GIB:.2f} GB", fg=gtt_col)
+                self.lbl_mem_dot.configure(text="·")
             else:
-                pill_parts.append("idle")
-            self.lbl_pill_text.configure(text=" · ".join(pill_parts))
+                self.lbl_gtt_key.configure(text="")
+                self.lbl_gtt_val.configure(text="")
+                self.lbl_mem_dot.configure(text="")
+
+            if ram_snap is not None:
+                self.lbl_ram_val.configure(text=f"{ram_snap.used / GIB:.1f}/{ram_snap.total / GIB:.1f} GB")
+
+            # Compact Pill single-row readout
+            self.lbl_pill_vram.configure(text=used_short)
+            pill_meta: list[str] = []
+            if temp_short:
+                pill_meta.append(temp_short)
+            if pwr_short:
+                pill_meta.append(pwr_short)
+            if st.loaded_models:
+                pill_meta.append(str(st.loaded_models[0].get("name") or "")[:16])
+            elif alert.level != "ok":
+                pill_meta.append(alert.badge)
+            else:
+                pill_meta.append("idle")
+            self.lbl_pill_meta.configure(
+                text=" | " + " | ".join(pill_meta),
+                fg=p["danger"] if alert.level == "crit" else (p["warn"] if alert.level == "warn" else p["text_sec"]),
+            )
 
             self._render_loaded(st.loaded_models, st.idle_remaining_sec)
             if self.expanded:
-                self.lbl_procs.configure(text=format_vram_processes_text(st.top_processes))
+                self._render_procs_widget(st.top_processes)
 
             dot_col = (
-                p["bad"]
+                p["danger"]
                 if (alert.level == "crit" or st.run_state == "error")
                 else (p["warn"] if (alert.level == "warn" or st.run_state == "running") else p["ok"])
             )
@@ -1023,13 +1819,13 @@ def run_tk_hud(
             if st.run_state == "running":
                 self.lbl_step.configure(text=st.current_step)
                 if st.latest_metric:
-                    self.val_prefill.configure(text=st.latest_metric.get("prefill", "-"))
-                    self.val_gen.configure(text=st.latest_metric.get("gen", "-"))
-                    self.val_peak.configure(text=st.latest_metric.get("peak", "-"))
+                    self._set_stat_pair(self.val_prefill, st.latest_metric.get("prefill", "-"))
+                    self._set_stat_pair(self.val_gen, st.latest_metric.get("gen", "-"))
+                    self._set_stat_pair(self.val_peak, st.latest_metric.get("peak", "-"))
             else:
                 self.lbl_step.configure(text="")
 
-            self.root.after(600, self._tick)
+            self.root.after(500, self._tick)
 
         def _close(self) -> None:
             self._alive = False
